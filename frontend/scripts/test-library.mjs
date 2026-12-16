@@ -9,15 +9,17 @@ page.on('pageerror',e=>errors.push(e.message));
 await page.route('**/*',r=>r.request().url().startsWith(url)?r.continue():r.abort());
 const click = t=>page.getByText(t,{exact:true}).first().click();
 const lookup = async q=>{
-  await click('查资料 · 回看联想 ↗');
+  await page.getByRole('button',{name:'搜索资料与联想记录'}).click();
   await page.getByRole('searchbox').fill(q);
 };
 try {
   await page.goto(url);
-  await click('＋ 快速收藏');
+  await click('快速收藏');
   await page.getByLabel('分享内容',{exact:true}).fill('课堂片段：登记每次回填的版本号 https://example.org/notes');
   await click('保存分享内容');
-  await click('完成');
+  await click('立即阅读');
+  await page.locator('[data-rag-paragraph]').filter({hasText:'登记每次'}).first().waitFor();
+  await page.goto(url);
   await lookup('登记每次');
   await page.getByRole('dialog').getByText(/课堂片段/).first().waitFor();
   await page.getByRole('searchbox').fill('粽子');
@@ -30,6 +32,10 @@ try {
   await page.waitForFunction(() => Array.from(document.images).some(img => img.src.endsWith('/water-cycle.svg') && img.naturalWidth > 0));
   await page.goto(url);
   await click('追查旧价格');
+  const qa = page.getByRole('button',{name:'AI 问答',exact:true});
+  await qa.click();
+  await page.getByText('Reader AI 问答',{exact:true}).waitFor();
+  await qa.click();
   await click('主动联想 · 找盲点');
   await click('补基础');
   await page.getByLabel('主动联想问题').fill('并发时如何检查版本？');
@@ -38,7 +44,7 @@ try {
   await page.getByText('已留在原段').first().waitFor();
   await page.reload();
   await lookup('并发时如何');
-  await click('联想记录');
+  await page.getByRole('dialog').getByText('联想记录',{exact:true}).click();
   await click('用新资料再找一次');
   await page.getByText(/关联这段原文/).first().click();
   await page.getByText(/已与原文建立双向联想/).waitFor();

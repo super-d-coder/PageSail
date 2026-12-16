@@ -15,11 +15,14 @@ export function readLabShares(): DocumentItem[] {
 
 export function saveLabShare(draft: { title: string; raw_content: string }) {
   const previous = readLabShares();
-  if (previous.some(doc => doc.raw_content === draft.raw_content)) return;
+  const existing = previous.find(doc => doc.raw_content === draft.raw_content);
+  if (existing) return existing.id;
+  const id = crypto.randomUUID();
   localStorage.setItem(key(), JSON.stringify([{
-    ...draft, id: crypto.randomUUID(), device_uuid: getOrCreateDeviceUUID(),
+    ...draft, id, device_uuid: getOrCreateDeviceUUID(),
     document_type: 'text', parse_status: 'ready', created_at: new Date().toISOString(),
   }, ...previous]));
+  return id;
 }
 
 export function mediaExamples(): DocumentItem[] {

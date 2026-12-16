@@ -36,7 +36,7 @@ try{
  await page.goto(url);
  await click('模拟收到分享');
  await click('保存分享内容');
- await click('完成');
+ await click('稍后再读');
  await page.reload();
  await page.getByText('分享摘录 · 迟到的请求',{exact:true}).first().waitFor();
  await click('追查旧价格');

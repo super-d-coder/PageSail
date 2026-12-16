@@ -49,11 +49,11 @@ try {
   await page.getByText('先记下问题，之后再找原文').click();
   await paragraph.getByText('待补原文',{exact:false}).waitFor();
   await page.goto(url);
-  await page.getByText('＋ 快速收藏').click();
+  await page.getByText('快速收藏').click();
   await page.getByLabel('分享内容',{exact:true}).fill('外婆的节日餐桌。At every family gathering, Grandma sets an extra place at the table.');
   await page.getByText('保存分享内容',{exact:true}).click();
-  await page.getByText('完成',{exact:true}).click();
-  await page.getByText('查资料 · 回看联想 ↗').click();
+  await page.getByText('稍后再读',{exact:true}).click();
+  await page.getByText('联想记录',{exact:true}).click();
   await page.getByRole('dialog').getByText('联想记录',{exact:true}).click();
   await page.getByRole('searchbox').fill('节日餐桌');
   await page.getByText('用新资料再找一次').click();

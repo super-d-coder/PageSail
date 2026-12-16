@@ -4,7 +4,7 @@ import { HomeCreateMenu } from '../components/HomeCreateMenu';
 import { startVoiceRippleMeter } from '../lib/voiceRippleMeter';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction, type TouchEvent } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Search, Sparkles, X, Mic, Aperture, Sun, Moon, HardDrive, Info, Clipboard, UploadCloud, RotateCcw, Keyboard, File as FileIcon, Check, Play, Headphones, Layers, AlertCircle, Inbox, EyeOff, SlidersHorizontal, ArrowUp } from 'lucide-react';
+import { History, BookmarkPlus, Search, Sparkles, X, Mic, Aperture, Sun, Moon, HardDrive, Info, Clipboard, UploadCloud, RotateCcw, Keyboard, File as FileIcon, Check, Play, Headphones, Layers, AlertCircle, Inbox, EyeOff, SlidersHorizontal, ArrowUp } from 'lucide-react';
 import { Skeleton, Spin } from 'antd';
 import { LoadingOutlined } from '@ant-design/icons';
 import { useAppStore } from '../store/useAppStore';
@@ -243,6 +243,8 @@ const formatRelativeDateTime = (value: string | null | undefined): string => {
 const Practice = lazy(() => import('../practice/Practice'));
 
 export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNavigate: (view: AppView) => void; isAboutOpen: boolean; setIsAboutOpen: (open: boolean) => void }) {
+  const [historyFirst, setHistoryFirst] = useState(false);
+  const [readyImport, setReadyImport] = useState('');
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
   const [homeGreeting] = useState(() => ({
     title: getHomeGreeting(),
@@ -1073,6 +1075,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     let failedCount = 0;
     let processingCount = 0;
     let shouldRefreshDocuments = false;
+    const completedImports = new Map<string, string>();
     const syncedDocIds = new Set<string>();
     const summaryItems: ReplaySummary['items'] = [];
 
@@ -1107,6 +1110,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
               raw_content: rawContent,
             }, task.id);
             syncedDocIds.add(response.doc_id);
+            completedImports.set(task.id, response.doc_id);
             await removePendingUploadById(task.id);
             successCount += 1;
             shouldRefreshDocuments = true;
@@ -1136,6 +1140,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             }
             const existingLinkDocument = findExistingLinkDocument(url);
             if (existingLinkDocument) {
+              completedImports.set(task.id, existingLinkDocument.id);
               await removePendingUploadById(task.id);
               successCount += 1;
               summaryItems.push({
@@ -1149,6 +1154,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             }
             const response = await importLinkDocument({ url }, task.id);
             syncedDocIds.add(response.doc_id);
+            completedImports.set(task.id, response.doc_id);
             await removePendingUploadById(task.id);
             successCount += 1;
             shouldRefreshDocuments = true;
@@ -1317,6 +1323,8 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             successCount += 1;
             shouldRefreshDocuments = true;
             syncedDocIds.add(parseTask.doc_id);
+            completedImports.set(task.id, parseTask.doc_id);
+            setReadyImport(parseTask.doc_id);
             summaryItems.push({
               taskId: task.id,
               kind: task.kind,
@@ -1396,6 +1404,9 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     }
     if (syncedDocIds.size > 0) {
       void syncDocumentVectorsThenBackfill(Array.from(syncedDocIds));
+    }
+    for (const [taskId, docId] of completedImports) {
+      window.dispatchEvent(new CustomEvent('pagesail:import-ready', {detail:{taskId,docId}}));
     }
     if (summaryItems.length > 0) {
       const summary: ReplaySummary = {
@@ -2124,7 +2135,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
                 <span className="home-quote text-[18px] leading-6">{homeGreeting.quote}</span>
               </h1>
             </div>
-          {isSearchExpanded && <LibraryLookup docs={visibleDocuments} dark={isDarkMode}
+          {isSearchExpanded && <LibraryLookup historyFirst={historyFirst} docs={visibleDocuments} dark={isDarkMode}
             close={() => setIsSearchExpanded(false)}
             open={async (id, excerpt, paragraphId, paragraphIndex) => {
               setIsSearchExpanded(false);
@@ -2136,7 +2147,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             key="search-btn"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            onClick={() => setIsSearchExpanded(true)}
+            onClick={() => {setHistoryFirst(false); setIsSearchExpanded(true);}}
             aria-label="搜索资料与联想记录"
             className={`library-search-trigger p-2 rounded-full transition-colors z-10 absolute right-0 top-0 ${isDarkMode ? 'hover:bg-gray-800/50' : 'hover:bg-gray-200/50'}`}
           >
@@ -2210,7 +2221,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       </AnimatePresence>
 
       {/* Nav Chips */}
-      <div className="library-filters flex gap-3 overflow-x-auto scroll-smooth hide-scrollbar mb-8 pb-2 -mx-4 px-4">
+      <div className="library-filters flex gap-3 overflow-x-auto scroll-smooth hide-scrollbar mb-3 pb-2 -mx-4 px-4">
         {['全部', '文本类', '链接类', '文件类'].map((tag) => (
           <NavChip
             key={tag}
@@ -2222,12 +2233,18 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
         ))}
       </div>
 
-      <div className="mb-4 flex flex-wrap items-center gap-3 text-sm">
-        <button className="rounded-full bg-violet-700 px-4 py-2 font-medium text-white"
-          onClick={() => window.dispatchEvent(new Event('pagesail:quick-text'))}>＋ 快速收藏</button>
-        <button className="rounded-full bg-violet-400/10 px-4 py-2 font-medium"
-          onClick={() => setIsSearchExpanded(true)}>查资料 · 回看联想 ↗</button>
+      <div className="mb-5 grid grid-cols-2 gap-3 text-sm font-medium sm:flex">
+        <button className="flex min-h-11 items-center justify-center gap-2 rounded-xl bg-[#6B46C1] px-4 text-white transition hover:bg-[#5938ab]"
+          onClick={() => window.dispatchEvent(new Event('pagesail:quick-text'))}><BookmarkPlus size={17}/>快速收藏</button>
+        <button className={cn('flex min-h-11 items-center justify-center gap-2 rounded-xl px-4', isDarkMode ? 'bg-violet-400/15 text-violet-200' : 'bg-[#ede9fa] text-[#5938ab]')}
+          onClick={() => {setHistoryFirst(true); setIsSearchExpanded(true);}}><History size={17}/>联想记录</button>
       </div>
+      {readyImport && visibleDocuments.some(doc => doc.id === readyImport) &&
+        <div className="mb-4 flex items-center gap-3 rounded-2xl bg-violet-400/10 p-4 text-sm">
+          <span className="min-w-0 flex-1 truncate">导入完成 · {findDocumentById(readyImport)?.title}</span>
+          <button className="font-semibold" onClick={() => {void openDocumentById(readyImport); setReadyImport('');}}>立即阅读</button>
+          <button aria-label="稍后再读" onClick={() => setReadyImport('')}><X size={16}/></button>
+        </div>}
       {/* Article List */}
       {import.meta.env.VITE_PRACTICE === 'true' && (
         <button className="mb-5 rounded-xl bg-teal-800 px-5 py-3 font-semibold text-white"

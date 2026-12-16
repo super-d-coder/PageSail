@@ -16,7 +16,7 @@ await page.addInitScript(() => {
   window.Capacitor = {
     PluginHeaders:[{ name:'PageSailShare', methods:[
       {name:'addListener',rtype:'callback'},
-      ...['readChunk','release','removeListener'].map(name=>({name,rtype:'promise'}))
+      ...['readChunk','release','removeListener','pasteText'].map(name=>({name,rtype:'promise'}))
     ]}],
     nativeCallback(plugin,method,options,cb) {
       window.share = cb;
@@ -24,6 +24,7 @@ await page.addInitScript(() => {
     },
     async nativePromise(plugin,method,options) {
       if(method==='removeListener') return;
+      if(method==='pasteText') return {text:'公众号文章 https://mp.weixin.qq.com/s/example'};
       window.received.push([method,options.token]);
       if(method==='readChunk') return window.received.length===2 ? {chunk:btoa('test PDF'),done:false} : {done:true};
     }
@@ -34,10 +35,11 @@ try {
   await page.waitForFunction(()=>typeof window.share==='function');
   await page.evaluate(()=>{
     window.share({token:'cancel',mime:'application/pdf'});
-    window.share({token:'confirm',mime:'application/pdf'});
+    window.share({token:'confirm',mime:'application/octet-stream',name:'第 1 讲.pdf'});
     window.share({text:'https://example.org/lecture',title:'课堂视频'});
   });
   await page.getByText('取消',{exact:true}).first().click();
+  await page.getByText('第 1 讲.pdf').waitFor();
   await page.getByText('加入导入队列',{exact:true}).click();
   await page.getByText('完成',{exact:true}).click();
   await page.getByText('保存分享内容',{exact:true}).click();
@@ -45,13 +47,17 @@ try {
   assert.deepEqual(await page.evaluate(()=>window.received),[
     ['release','cancel'],['readChunk','confirm'],['readChunk','confirm'],['release','confirm']
   ]);
+  await page.getByText('快速收藏',{exact:true}).click();
+  await page.getByText('从剪贴板粘贴').click();
+  await page.getByText('已识别链接 · mp.weixin.qq.com').waitFor();
+  await page.getByText('取消',{exact:true}).first().click();
   await page.reload();
   const saved = await page.evaluate(async()=>{
     const api = await import('/src/offline/uploadQueue.ts');
     const pending = api.readPendingUploads();
     const file = await api.readPendingFileBlob(pending.find(t=>t.kind==='file').id);
-    return [file.type,await file.text(),pending.find(t=>t.kind==='text')?.payload.raw_content];
+    return [file.name,file.type,await file.text(),pending.find(t=>t.kind==='text')?.payload.raw_content];
   });
-  assert.deepEqual(saved,['application/pdf','test PDF','课堂视频\n\nhttps://example.org/lecture']);
+  assert.deepEqual(saved,['第 1 讲.pdf','application/pdf','test PDF','课堂视频\n\nhttps://example.org/lecture']);
   console.log('PASS simulated Android cancel, file, link, offline reload');
 } finally { await browser.close(); }

@@ -3795,7 +3795,16 @@ export default function Reader({
         </button>
         <span className={`text-sm font-medium truncate max-w-[200px] ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>{readingTitle}</span>
         
-        <div className="flex items-center gap-1 relative">
+        <div className="relative flex shrink-0 items-center gap-1">
+          <button type="button" aria-label="AI 问答" aria-expanded={isReaderQaOpen} data-reader-tool
+            className={cn('flex items-center gap-1 rounded-full px-2 py-2.5 text-xs font-semibold', isDarkMode ? 'text-violet-200' : 'text-[#6B46C1]')}
+            onClick={() => {
+              setIsTypographyOpen(false);
+              setIsOutlineOpen(false);
+              setReaderQaOpen(!isReaderQaOpen);
+            }}>
+            <MessageCircle size={17}/>AI<span className="hidden sm:inline">问答</span>
+          </button>
           {readingBlocks.length > 0 && (
             <button
               onClick={() => {
@@ -4472,26 +4481,7 @@ export default function Reader({
               </div>
             </div>
           </motion.div>
-        ) : (
-          <motion.button
-            key="reader-qa-collapsed"
-            initial={{ opacity: 0, x: -8, y: 16, scale: 0.9 }}
-            animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
-            exit={{ opacity: 0, x: -6, y: 10, scale: 0.92 }}
-            transition={{ duration: 0.14, ease: 'easeOut' }}
-            style={{ transformOrigin: 'left bottom' }}
-            onClick={() => setReaderQaOpen(true)}
-            className={cn(
-              "fixed left-5 bottom-9 z-[56] inline-flex items-center gap-2 rounded-full border px-3.5 py-2.5 text-sm font-semibold backdrop-blur-2xl shadow-[0_12px_30px_rgba(0,0,0,0.16)]",
-              isDarkMode
-                ? "bg-[#1B1D22]/88 border-[#5C6683]/28 text-[#D9E2F6]"
-                : "bg-[#F9FAFC]/92 border-[#A9B5C8]/40 text-[#2F3B4F]",
-            )}
-          >
-            <MessageCircle className={cn("h-4 w-4", isDarkMode ? "text-[#B8C5E8]" : "text-[#60789A]")} />
-            AI 问答
-          </motion.button>
-        )}
+        ) : null}
       </AnimatePresence>
 
       {/* Mini Player Pill */}

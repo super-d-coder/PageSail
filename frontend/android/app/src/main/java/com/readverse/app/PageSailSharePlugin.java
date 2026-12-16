@@ -1,6 +1,10 @@
 package com.readverse.app;
 
 import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Process;
@@ -36,22 +40,25 @@ public class PageSailSharePlugin extends Plugin {
 
     @Override
     protected void handleOnNewIntent(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        if (intent == null) return;
+        boolean view = Intent.ACTION_VIEW.equals(intent.getAction());
+        if (!view && !Intent.ACTION_SEND.equals(intent.getAction())) return;
         JSObject data = new JSObject();
         String mime = intent.getType();
-        if ("text/plain".equals(mime) && intent.hasExtra(Intent.EXTRA_TEXT)) {
+        if (!view && ("text/plain".equals(mime) || "text/html".equals(mime))
+                && !intent.hasExtra(Intent.EXTRA_STREAM) && intent.hasExtra(Intent.EXTRA_TEXT)) {
             CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
             if (text == null || text.length() == 0) return;
             data.put("text", text.toString());
             String title = intent.getStringExtra(Intent.EXTRA_SUBJECT);
             if (title != null) data.put("title", title);
         } else {
-            Object extra = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            Object extra = view ? intent.getData() : intent.getParcelableExtra(Intent.EXTRA_STREAM);
             Uri uri = extra instanceof Uri ? (Uri) extra : null;
-            if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0)
+            if (!view && uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0)
                 uri = intent.getClipData().getItemAt(0).getUri();
             if (uri == null || !"content".equals(uri.getScheme()) || uri.getAuthority() == null
-                    || uri.getAuthority().startsWith(getContext().getPackageName())
+                    || uri.getAuthority().contains(getContext().getPackageName() + ".fileprovider")
                     || getContext().checkUriPermission(uri, Process.myPid(), Process.myUid(),
                         Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
                 data.put("error", "permission");
@@ -63,12 +70,45 @@ public class PageSailSharePlugin extends Plugin {
                         shares.put(token, new Pending(uri));
                         data.put("token", token);
                         data.put("mime", mime);
+                        Uri shared = uri;
+                        intent.setAction(null);
+                        execute(() -> describeFile(shared, data));
+                        return;
                     }
                 }
             }
         }
         notifyListeners("share", data, true);
         intent.setAction(null);
+    }
+
+    private void describeFile(Uri uri, JSObject data) {
+        // Metadata only. A provider may omit either column or disallow queries.
+        try (Cursor cursor = getContext().getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) data.put("name", cursor.getString(index));
+            }
+        } catch (RuntimeException ignored) {}
+        try {
+            data.put("providerMime", getContext().getContentResolver().getType(uri));
+        } catch (RuntimeException ignored) {}
+        notifyListeners("share", data, true);
+    }
+
+    @PluginMethod
+    public void pasteText(PluginCall call) {
+        try {
+            ClipboardManager clipboard = getContext().getSystemService(ClipboardManager.class);
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+            JSObject result = new JSObject();
+            result.put("text", text == null ? "" : text.toString());
+            call.resolve(result);
+        } catch (RuntimeException e) {
+            call.reject("clipboard unavailable");
+        }
     }
 
     // Only the opaque token is accepted from the WebView. Read after confirmation.

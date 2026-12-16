@@ -369,7 +369,10 @@ export default function App() {
 
   return (
     <>
-      <ShareInbox />
+      <ShareInbox onRead={doc => {
+        setCurrentReadingDocument(doc);
+        navigateTo('reader');
+      }} />
       {audioUrl && (
         <audio
           ref={audioRef}

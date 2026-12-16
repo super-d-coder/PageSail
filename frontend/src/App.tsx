@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback, startTransit
 import { flushSync } from 'react-dom';
 import { TabletSidebar } from './components/TabletSidebar';
 import { AboutDialog } from './components/AboutDialog';
+import { ShareInbox } from './components/ShareInbox';
 import Home from './pages/Home';
 import { useAppStore } from './store/useAppStore';
 import { fetchHealth } from './api/system';
@@ -368,6 +369,7 @@ export default function App() {
 
   return (
     <>
+      <ShareInbox />
       {audioUrl && (
         <audio
           ref={audioRef}

@@ -1,3 +1,6 @@
+import { sharedUrl } from '../lib/sharedUrl';
+import { Exploration } from '../components/Exploration';
+import { RecallPicker } from '../components/RecallPicker';
 import { sheetMotion } from '../lib/sheetMotion';
 import { ReaderOutlineContents } from '../components/ReaderOutlineContents';
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, type CSSProperties, type ReactNode } from 'react';
@@ -598,6 +601,7 @@ type ReaderBlockViewProps = {
   documentImageAssetsVersion: string;
   renderBlockBody: (block: ReaderBlock) => ReactNode;
   renderRagVisibilityStatus: (status: ReaderRagVisibilityStatus | null) => ReactNode;
+  onRecallJump: (docId: string, excerpt: string) => void;
   onRemoveAnnotation: (annotationId: string) => void;
 };
 
@@ -611,6 +615,7 @@ const ReaderBlockView = memo(function ReaderBlockView({
   renderBlockBody,
   renderRagVisibilityStatus,
   onRemoveAnnotation,
+  onRecallJump,
 }: ReaderBlockViewProps) {
   return (
     <motion.div
@@ -689,8 +694,17 @@ const ReaderBlockView = memo(function ReaderBlockView({
               <BookmarkPlus className="h-3.5 w-3.5" />
             )}
           </span>
-          <span className="min-w-0 flex-1 break-words">
-            {annotation.kind === 'qa_excerpt' ? (
+          <div className="min-w-0 flex-1 break-words">
+            {annotation.kind === 'recall' ? (
+              <details>
+                <summary className="cursor-pointer font-medium">联想 · 「{annotation.selectedText}」{annotation.question}</summary>
+                <p className="my-2 border-l-2 border-current/30 pl-3">{annotation.note}</p>
+                <button type="button" className="text-left font-semibold underline underline-offset-4"
+                  onClick={() => annotation.sourceDocId && onRecallJump(annotation.sourceDocId, annotation.note)}>
+                  回到原文 · {annotation.sourceTitle || '来源文档'} ↗
+                </button>
+              </details>
+            ) : annotation.kind === 'qa_excerpt' ? (
               <>
                 <span className="font-medium">Q：{annotation.question}</span>
                 <br />
@@ -706,7 +720,7 @@ const ReaderBlockView = memo(function ReaderBlockView({
                 {annotation.note && <span className="font-medium">{annotation.note}</span>}
               </>
             )}
-          </span>
+          </div>
           <button
             type="button"
             aria-label="删除批注"
@@ -1248,6 +1262,7 @@ export default function Reader({
     clearPendingWormholeTarget,
     setPendingWormholeTarget,
     setCurrentReadingDocument,
+    documents,
     findDocumentById,
     ensureDocumentDetail,
     pausePlayback,
@@ -1278,6 +1293,7 @@ export default function Reader({
     paragraphId: string;
     text: string;
   } | null>(null);
+  const [isRecallOpen, setRecallOpen] = useState(false);
   const [isNoteInputOpen, setIsNoteInputOpen] = useState(false);
   const [noteDraft, setNoteDraft] = useState('');
 
@@ -1420,6 +1436,9 @@ export default function Reader({
     : currentReadingDocument.document_type === 'voice_note'
       ? VOICE_NOTE_EMPTY_PARAGRAPHS
       : NO_PARAGRAPHS;
+  const bookmarkUrl = useMemo(() =>
+    !webSourceUrl && readingSourceContent.length <= 2000 ? sharedUrl(readingSourceContent) : null,
+    [webSourceUrl, readingSourceContent]);
   const readingBlocks = useMemo(
     () => buildReaderBlocks(readingSourceContent, readingTitle, readingFallbackParagraphs),
     [readingFallbackParagraphs, readingSourceContent, readingTitle],
@@ -1840,10 +1859,17 @@ export default function Reader({
     setAnnotations(
       currentReadingDocumentId ? listReaderAnnotationsByDoc(currentReadingDocumentId) : [],
     );
+    setRecallOpen(false);
     setPendingSelection(null);
     setIsNoteInputOpen(false);
     setNoteDraft('');
   }, [currentReadingDocumentId]);
+
+  const jumpRef = useRef(handleOpenRagSourceDoc);
+  useLayoutEffect(() => { jumpRef.current = handleOpenRagSourceDoc; });
+  const jumpToRecall = useCallback((id: string, excerpt: string) => {
+    void jumpRef.current(id, excerpt);
+  }, []);
 
   const refreshAnnotations = useCallback(() => {
     if (currentReadingDocumentId) {
@@ -1927,6 +1953,7 @@ export default function Reader({
       if (!paragraphId) {
         return;
       }
+      setRecallOpen(false);
       setPendingSelection({ paragraphId, text: text.slice(0, 300) });
       setIsNoteInputOpen(false);
       setNoteDraft('');
@@ -1934,6 +1961,7 @@ export default function Reader({
   };
 
   const clearPendingSelection = () => {
+    setRecallOpen(false);
     setPendingSelection(null);
     setIsNoteInputOpen(false);
     setNoteDraft('');
@@ -1985,6 +2013,17 @@ export default function Reader({
     } else {
       showSourceJumpNotice('本机存储已满，笔记未能保存');
     }
+  };
+
+  const saveIdea = (paragraphId: string, question: string, idea: string) => {
+    if (!currentReadingDocumentId) return false;
+    const saved = addReaderAnnotation({
+      docId: currentReadingDocumentId, paragraphId, paragraphIndex: resolveParagraphIndex(paragraphId),
+      paragraphPreview: readingTextByParagraphId.get(paragraphId),
+      kind: 'qa_excerpt', question: 'AI 探索 · 待查证 · ' + question, note: idea,
+    });
+    if (saved) refreshAnnotations();
+    return Boolean(saved);
   };
 
   const handleSaveQaExcerpt = (item: ReaderQaHistoryItem) => {
@@ -3865,6 +3904,17 @@ export default function Reader({
           {readingTitle}
         </h1>
 
+        {bookmarkUrl && (
+          <a href={bookmarkUrl} target="_blank" rel="noopener noreferrer"
+            className="inline-block text-sm font-medium underline underline-offset-4">
+            打开文中链接 · {new URL(bookmarkUrl).hostname} ↗
+          </a>
+        )}
+        {currentReadingDocumentId && !degradedNotice && readingSourceContent && readingBlocks.length > 0 && (
+          <Exploration key={currentReadingDocumentId} docId={currentReadingDocumentId}
+            context={readingSourceContent}
+            onSave={idea => saveIdea(readingBlocks[0].id, '文章盲点', idea)} />
+        )}
         {degradedNotice ? (
           <DegradedNoticeCard notice={degradedNotice} sourceUrl={webSourceUrl} isDarkMode={isDarkMode} />
         ) : null}
@@ -3969,6 +4019,7 @@ export default function Reader({
                 documentImageAssetsVersion={documentImageAssetsVersion}
                 renderBlockBody={renderBlockBody}
                 renderRagVisibilityStatus={renderRagVisibilityStatus}
+                onRecallJump={jumpToRecall}
                 onRemoveAnnotation={handleRemoveAnnotation}
               />
             );
@@ -3999,8 +4050,8 @@ export default function Reader({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
             className={cn(
-              'fixed bottom-24 left-5 right-5 z-[58] mx-auto max-w-[456px] rounded-[20px] border p-3 font-sans shadow-[0_16px_48px_rgba(0,0,0,0.18)] backdrop-blur-2xl',
-              isDarkMode ? 'bg-[#1B1D22]/92 border-[#5C6683]/28' : 'bg-white/95 border-[#A9B5C8]/40',
+              'fixed bottom-24 left-5 right-5 z-[58] mx-auto max-h-[65dvh] overflow-y-auto max-w-[456px] rounded-[20px] border p-3 font-sans shadow-[0_16px_48px_rgba(0,0,0,0.18)] backdrop-blur-2xl',
+              isDarkMode ? 'bg-[#1B1D22]/92 text-gray-100 border-[#5C6683]/28' : 'bg-white/95 text-gray-800 border-[#A9B5C8]/40',
             )}
           >
             <div className="flex items-start gap-2">
@@ -4016,7 +4067,29 @@ export default function Reader({
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            {isNoteInputOpen ? (
+            {isRecallOpen && currentReadingDocumentId ? (
+              <RecallPicker key={pendingSelection.paragraphId + pendingSelection.text}
+                onIdea={(question, idea) => saveIdea(pendingSelection.paragraphId, question || pendingSelection.text, idea)}
+                documents={documents} docId={currentReadingDocumentId} text={pendingSelection.text}
+                onSave={(question, source) => {
+                  const saved = addReaderAnnotation({
+                    kind: 'recall', docId: currentReadingDocumentId,
+                    paragraphId: pendingSelection.paragraphId,
+                    paragraphIndex: resolveParagraphIndex(pendingSelection.paragraphId),
+                    paragraphPreview: readingTextByParagraphId.get(pendingSelection.paragraphId),
+                    selectedText: pendingSelection.text, question,
+                    sourceDocId: source.docId, sourceTitle: source.title, note: source.excerpt,
+                  });
+                  if (!saved) {
+                    showSourceJumpNotice(isReaderAnnotationLimitReached(currentReadingDocumentId)
+                      ? '本文批注已满' : '联想保存失败，请检查本机存储空间');
+                    return;
+                  }
+                  refreshAnnotations();
+                  clearPendingSelection();
+                  showSourceJumpNotice('联想已保存在原段落下方');
+                }} />
+            ) : isNoteInputOpen ? (
               <div className="mt-2 flex items-center gap-2">
                 <input
                   autoFocus
@@ -4049,6 +4122,10 @@ export default function Reader({
               </div>
             ) : (
               <div className="mt-2 flex items-center gap-2">
+                <button type="button" onClick={() => setRecallOpen(true)}
+                  className="h-9 flex-1 rounded-xl bg-[#6B46C1] text-xs font-medium text-white">
+                  超级联想
+                </button>
                 <button
                   type="button"
                   onClick={handleSaveHighlight}

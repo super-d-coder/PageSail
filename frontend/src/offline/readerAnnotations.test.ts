@@ -275,3 +275,17 @@ test('旧批注记录缺少稳定段落字段时仍兼容读取', () => {
   assert.equal(list[0].paragraphPreview, '');
   assert.equal(list[0].paragraphIndex, 2);
 });
+
+test('联想保留问题、选区、来源和原句，删除当前文档后清除', () => {
+  const input = {
+    docId: 'exercise', paragraphIndex: 1, paragraphId: 'p2', kind: 'recall' as const,
+    selectedText: '传统文化', question: '以前的英文例句？', note: 'Traditional culture matters.',
+    sourceDocId: 'notes', sourceTitle: '英语写作',
+  };
+  assert.equal(addReaderAnnotation({ ...input, sourceDocId: '' }), null);
+  const saved = addReaderAnnotation(input);
+  assert.ok(saved);
+  assert.deepEqual(listReaderAnnotationsByDoc('exercise'), [saved]);
+  removeReaderAnnotationsByDoc('exercise');
+  assert.equal(countReaderAnnotations(), 0);
+});

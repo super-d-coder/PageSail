@@ -1,0 +1,50 @@
+import { getOrCreateDeviceUUID } from '../utils/device';
+import { Exploration } from './Exploration';
+import { useState } from 'react';
+import { searchRecall, type RecallSource } from '../offline/recall';
+import type { DocumentItem } from '../types/document';
+
+type Props = {
+  documents: DocumentItem[];
+  docId: string;
+  text: string;
+  onIdea: (question: string, idea: string) => boolean;
+  onSave: (question: string, source: RecallSource) => void;
+};
+
+export function RecallPicker({ documents, docId, text, onSave, onIdea }: Props) {
+  const [question, setQuestion] = useState('');
+  const [hits, setHits] = useState(() => searchRecall(documents, docId, getOrCreateDeviceUUID(), text, ''));
+  const [searched, setSearched] = useState('');
+  return (
+    <div className="mt-2 text-xs leading-5">
+      <p className="mb-2 opacity-75">从本机其他文档找原句 · 仅在此设备保存</p>
+      <form className="flex gap-2" onSubmit={event => {
+        event.preventDefault();
+        setHits(searchRecall(documents, docId, getOrCreateDeviceUUID(), text, question));
+        setSearched(question);
+      }}>
+        <input autoFocus maxLength={180} value={question} onChange={e => setQuestion(e.target.value)}
+          aria-label="联想问题" placeholder="想找什么？可补充英文或关键词"
+          className="min-w-0 flex-1 rounded-xl border border-current/20 bg-transparent px-3" />
+        <button className="rounded-xl bg-[#6B46C1] px-4 py-2 text-white">查找</button>
+      </form>
+      <Exploration key={question} docId={docId} context={text} question={question}
+        onSave={idea => onIdea(question, idea)} />
+      <div className="mt-2 max-h-[32vh] overflow-y-auto overscroll-contain">
+        {question !== searched ? <p>点击查找以更新结果</p> : hits.length === 0 ?
+          <p>没有匹配的原句。试试其他关键词，或先打开相关资料缓存正文。</p> :
+          hits.map((hit, i) => (
+            <button key={i} className="block w-full rounded-xl p-2 text-left hover:bg-violet-400/10"
+              onClick={() => onSave(question.trim() || '在哪里见过这段内容？', hit)}>
+              <span className="flex justify-between gap-3 font-semibold">
+                <span className="truncate">{hit.title}</span>
+                <span className="shrink-0 text-violet-500">保存联想 ＋</span>
+              </span>
+              <span className="block break-words opacity-85">{hit.excerpt}</span>
+            </button>
+          ))}
+      </div>
+    </div>
+  );
+}

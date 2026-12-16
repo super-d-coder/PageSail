@@ -9,6 +9,8 @@ import { LoadingOutlined } from '@ant-design/icons';
 import { useAppStore } from '../store/useAppStore';
 import { cn } from '../lib/utils';
 import type { AppView } from '../lib/navigation';
+import { scheduleExploration } from '../lib/exploration';
+import { sharedUrl } from '../lib/sharedUrl';
 import { createDocument, deleteDocument, fetchDocumentParseTask, importLinkDocument, updateDocumentTitle, uploadDocument, uploadVoiceNote } from '../api/documents';
 import { clearPendingVectorSyncForDocs, pendingVectorSyncDocIds, queuePendingVectorSync, recordVectorSyncAttempt } from '../offline/pendingVectorSync';
 import { fetchVectorSyncStatus } from '../api/rag';
@@ -245,6 +247,13 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
   }));
   const [searchQuery, setSearchQuery] = useState('');
   const [isExtractingLink, setIsExtractingLink] = useState(false);
+  const [autoExplore, setAutoExplore] = useState(false);
+  const explorationOption = (
+    <label className="mx-5 my-2 flex items-center gap-2 text-xs">
+      <input type="checkbox" checked={autoExplore} onChange={e => setAutoExplore(e.target.checked)} />
+      保存后让 AI 提供探索方向（摘录发至云端）
+    </label>
+  );
   const [linkUrl, setLinkUrl] = useState('');
   const [linkErrorMessage, setLinkErrorMessage] = useState<string | null>(null);
   const [textDraft, setTextDraft] = useState('');
@@ -321,6 +330,10 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     clearAudio,
     setPendingWormholeTarget,
   } = useAppStore();
+  useEffect(() => {
+    if (!activeFabPanel) setAutoExplore(false);
+  }, [activeFabPanel]);
+
   const isDarkMode = theme === 'dark';
   const [continueReadingEntry] = useState<ReadingProgressEntry | null>(() =>
     getMostRecentReadingProgress(),
@@ -1826,6 +1839,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       void syncDocumentVectorsThenBackfill([response.doc_id]);
       setFabPanel(null);
       setTextDraft('');
+      if (autoExplore) scheduleExploration(response.doc_id);
       await openDocumentById(response.doc_id);
     } catch (error) {
       const message = error instanceof Error ? error.message : '文本保存失败';
@@ -1927,7 +1941,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
   const handleImportLink = async () => {
     let normalized: string;
     try {
-      normalized = normalizeUserWebUrlInput(linkUrl);
+      normalized = sharedUrl(linkUrl) || normalizeUserWebUrlInput(linkUrl);
     } catch (error) {
       setLinkErrorMessage(
         error instanceof UserWebUrlInputError
@@ -1953,6 +1967,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       void syncDocumentVectorsThenBackfill([response.doc_id]);
       setFabPanel(null);
       setLinkUrl('');
+      if (autoExplore) scheduleExploration(response.doc_id);
       await openDocumentById(response.doc_id);
     } catch (error) {
       const message = error instanceof Error ? error.message : '链接导入失败';
@@ -2512,6 +2527,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
                 {isSavingText ? '保存中...' : '保存至大脑'}
               </button>
             </header>
+            {explorationOption}
             {textErrorMessage ? (
               <div className="px-6">
                 <p className={`text-[12px] ${isDarkMode ? 'text-red-300' : 'text-red-600'}`}>{textErrorMessage}</p>
@@ -2565,6 +2581,13 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
                 <Clipboard className="w-4 h-4" />
               </button>
             </div>
+            {explorationOption}
+            {sharedUrl(linkUrl) && !textDraft && (
+              <button type="button" disabled={isExtractingLink} className="mb-3 w-full text-sm text-violet-600"
+                onClick={() => { setTextDraft(linkUrl); setLinkUrl(''); setFabPanel('text'); }}>
+                只收藏分享文字与链接，不抓取正文
+              </button>
+            )}
             {linkErrorMessage ? (
               <div className="mb-4">
                 <p className={`text-[12px] ${isDarkMode ? 'text-red-300' : 'text-red-600'}`}>{linkErrorMessage}</p>

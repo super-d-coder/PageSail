@@ -3,7 +3,7 @@ import { getOrCreateDeviceUUID } from '../utils/device';
 const READER_ANNOTATIONS_KEY = 'readverse.offline.reader-annotations.v1';
 export const MAX_ANNOTATIONS_PER_DOC = 200;
 
-export type ReaderAnnotationKind = 'highlight' | 'note' | 'qa_excerpt';
+export type ReaderAnnotationKind = 'highlight' | 'note' | 'qa_excerpt' | 'recall';
 
 export type ReaderAnnotation = {
   id: string;
@@ -12,6 +12,8 @@ export type ReaderAnnotation = {
   paragraphIndex: number;
   paragraphPreview: string;
   kind: ReaderAnnotationKind;
+  sourceDocId?: string;
+  sourceTitle?: string;
   selectedText: string;
   note: string;
   question: string;
@@ -23,7 +25,7 @@ type ReaderAnnotationState = {
   annotations: ReaderAnnotation[];
 };
 
-const ANNOTATION_KINDS: ReaderAnnotationKind[] = ['highlight', 'note', 'qa_excerpt'];
+const ANNOTATION_KINDS: ReaderAnnotationKind[] = ['highlight', 'note', 'qa_excerpt', 'recall'];
 const MAX_TEXT_CHARS = 600;
 
 const buildScopedKey = (): string => `${READER_ANNOTATIONS_KEY}:${getOrCreateDeviceUUID()}`;
@@ -58,6 +60,10 @@ const normalizeAnnotation = (value: unknown): ReaderAnnotation | null => {
     kind: candidate.kind as ReaderAnnotationKind,
     selectedText: clampText(candidate.selectedText),
     note: clampText(candidate.note),
+    ...(candidate.kind === 'recall' && typeof candidate.sourceDocId === 'string' ? {
+      sourceDocId: candidate.sourceDocId,
+      sourceTitle: clampText(candidate.sourceTitle),
+    } : {}),
     question: clampText(candidate.question),
     createdAt:
       typeof candidate.createdAt === 'string' ? candidate.createdAt : new Date(0).toISOString(),
@@ -131,6 +137,8 @@ export const addReaderAnnotation = (input: {
   paragraphIndex: number;
   paragraphPreview?: string;
   kind: ReaderAnnotationKind;
+  sourceDocId?: string;
+  sourceTitle?: string;
   selectedText?: string;
   note?: string;
   question?: string;
@@ -147,9 +155,15 @@ export const addReaderAnnotation = (input: {
     kind: input.kind,
     selectedText: clampText(input.selectedText),
     note: clampText(input.note),
+    ...(input.kind === 'recall' && typeof input.sourceDocId === 'string' ? {
+      sourceDocId: input.sourceDocId,
+      sourceTitle: clampText(input.sourceTitle),
+    } : {}),
     question: clampText(input.question),
     createdAt: new Date().toISOString(),
   };
+  if (annotation.kind === 'recall' &&
+      (!annotation.sourceDocId || !annotation.selectedText || !annotation.note || !annotation.question)) return null;
   if (annotation.kind === 'highlight' && !annotation.selectedText) {
     return null;
   }

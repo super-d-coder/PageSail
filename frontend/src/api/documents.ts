@@ -57,7 +57,8 @@ export const fetchDocuments = async (options?: FetchDocumentsOptions) => {
     return fetchDocumentPage(options);
   }
 
-  const documents: DocumentItem[] = [];
+  const documents: DocumentItem[] = import.meta.env?.VITE_READER_LAB === 'true'
+    ? (await import('../lib/labShares')).readLabShares() : [];
   let offset = 0;
   while (true) {
     const page = await fetchDocumentPage({ limit: DOCUMENTS_PAGE_SIZE, offset });

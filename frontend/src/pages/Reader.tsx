@@ -1,3 +1,7 @@
+import { Fragment } from 'react';
+import { Rediscovery } from '../components/Rediscovery';
+import { buildConnections, type Connection } from '../offline/connections';
+import { getOrCreateDeviceUUID } from '../utils/device';
 import { sharedUrl } from '../lib/sharedUrl';
 import { Exploration } from '../components/Exploration';
 import { RecallPicker } from '../components/RecallPicker';
@@ -92,6 +96,7 @@ import {
 import {
   addReaderAnnotation,
   isReaderAnnotationLimitReached,
+  incomingRecalls,
   listReaderAnnotationsByDoc,
   removeReaderAnnotation,
   type ReaderAnnotation,
@@ -188,7 +193,7 @@ const VOICE_NOTE_EMPTY_PARAGRAPHS = [
   '原始录音已保存。',
   '自动转写能力接入后，这里会展示整理后的正文内容。',
 ];
-const SHOW_RAG_DEBUG = import.meta.env.DEV || import.meta.env.VITE_SHOW_RAG_DEBUG === 'true';
+const SHOW_RAG_DEBUG = import.meta.env.VITE_SHOW_RAG_DEBUG === 'true';
 const SHOW_RAG_TRACE = SHOW_RAG_DEBUG && import.meta.env.VITE_SHOW_RAG_TRACE === 'true';
 const READER_RAG_CLOUD_SOFT_TIMEOUT_MS = 1200;
 const READER_RAG_CLOUD_HARD_TIMEOUT_MS = 2500;
@@ -697,7 +702,8 @@ const ReaderBlockView = memo(function ReaderBlockView({
           <div className="min-w-0 flex-1 break-words">
             {annotation.kind === 'recall' ? (
               <details>
-                <summary className="cursor-pointer font-medium">联想 · 「{annotation.selectedText}」{annotation.question}</summary>
+                <summary className="cursor-pointer font-medium">先回忆一下 · {annotation.question}</summary>
+                <span className="block opacity-75">「{annotation.selectedText}」{annotation.via && ' · ' + annotation.via}</span>
                 <p className="my-2 border-l-2 border-current/30 pl-3">{annotation.note}</p>
                 <button type="button" className="text-left font-semibold underline underline-offset-4"
                   onClick={() => annotation.sourceDocId && onRecallJump(annotation.sourceDocId, annotation.note)}>
@@ -1910,6 +1916,52 @@ export default function Reader({
     return map;
   }, [annotations, readingBlocks, readingParagraphs]);
 
+  const incoming = useMemo(() => {
+    const byBlock = new Map<string, ReaderAnnotation[]>();
+    if (!currentReadingDocumentId) return byBlock;
+    for (const item of incomingRecalls(currentReadingDocumentId)) {
+      if (!documents.some(doc => doc.id === item.docId && doc.device_uuid === getOrCreateDeviceUUID())) continue;
+      const index = resolveParagraphIndexByContent(readingParagraphs, item.note);
+      if (index === null) continue;
+      const id = readingBlocks[index].id;
+      byBlock.set(id, [...(byBlock.get(id) || []), item]);
+    }
+    return byBlock;
+  }, [currentReadingDocumentId, documents, readingParagraphs, readingBlocks]);
+
+  const nearby = useMemo(() => {
+    if (!currentReadingDocumentId || degradedNotice || readerReadBlockReason) return null;
+    return buildConnections(documents, getOrCreateDeviceUUID(), currentReadingDocumentId);
+  }, [currentReadingDocumentId, documents, degradedNotice, readerReadBlockReason]);
+
+  const discovery = useMemo(() => {
+    if (!nearby) return null;
+    let best: { id: string; hit: Connection } | null = null;
+    for (const block of readingBlocks.slice(0, 32)) {
+      if (block.plainText.length < 10) continue;
+      const hit = nearby(block.plainText)[0];
+      if (hit && (!best || hit.score > best.hit.score)) best = { id: block.id, hit };
+    }
+    return best;
+  }, [nearby, readingBlocks]);
+
+  const saveConnection = (id: string, question: string, hit: Connection) => {
+    if (!currentReadingDocumentId) return false;
+    const preview = readingTextByParagraphId.get(id) || '';
+    const saved = addReaderAnnotation({
+      kind: 'recall', docId: currentReadingDocumentId, paragraphId: id,
+      paragraphIndex: resolveParagraphIndex(id), paragraphPreview: preview,
+      selectedText: preview.slice(0, 65), question, note: hit.excerpt,
+      sourceDocId: hit.docId, sourceTitle: hit.title,
+      via: hit.via ? hit.reason + ' · ' + hit.via.title : undefined,
+    });
+    if (saved) {
+      refreshAnnotations();
+      showSourceJumpNotice('已连接两篇资料。展开问题，去原文看看另一端。');
+    }
+    return Boolean(saved);
+  };
+
   // WD-Q4：正文变短/重导入后，paragraphIndex 越界的批注会挂不上当前段落而静默消失——
   // 检测越界批注数并对每篇提示一次「可能错位」，而非让用户以为批注丢了（不做完整再定位，
   // 见 F-Q1 锚点稳定性边界）。
@@ -2020,7 +2072,8 @@ export default function Reader({
     const saved = addReaderAnnotation({
       docId: currentReadingDocumentId, paragraphId, paragraphIndex: resolveParagraphIndex(paragraphId),
       paragraphPreview: readingTextByParagraphId.get(paragraphId),
-      kind: 'qa_excerpt', question: 'AI 探索 · 待查证 · ' + question, note: idea,
+      kind: 'qa_excerpt', question: (import.meta.env.VITE_READER_LAB === 'true'
+        ? '本地对照 · ' : 'AI 探索 · 待查证 · ') + question, note: idea,
     });
     if (saved) refreshAnnotations();
     return Boolean(saved);
@@ -3911,7 +3964,8 @@ export default function Reader({
           </a>
         )}
         {currentReadingDocumentId && !degradedNotice && readingSourceContent && readingBlocks.length > 0 && (
-          <Exploration key={currentReadingDocumentId} docId={currentReadingDocumentId}
+          <Exploration nearby={nearby} onConnect={(question, hit) => saveConnection(readingBlocks[0].id, question, hit)}
+            key={currentReadingDocumentId} docId={currentReadingDocumentId}
             context={readingSourceContent}
             onSave={idea => saveIdea(readingBlocks[0].id, '文章盲点', idea)} />
         )}
@@ -4007,8 +4061,8 @@ export default function Reader({
             const isWormholeHit = wormholeParagraphId === block.id;
             const shouldShowRagVisibility = activeParagraphId === block.id;
             return (
+              <Fragment key={block.id}>
               <ReaderBlockView
-                key={block.id}
                 block={block}
                 isDarkMode={isDarkMode}
                 isWormholeHit={isWormholeHit}
@@ -4022,6 +4076,19 @@ export default function Reader({
                 onRecallJump={jumpToRecall}
                 onRemoveAnnotation={handleRemoveAnnotation}
               />
+              {incoming.get(block.id)?.map(item => (
+                <button key={item.id} onClick={() => jumpToRecall(item.docId, item.paragraphPreview)}
+                  className="mt-2 block w-full rounded-xl border border-teal-500/30 bg-teal-500/5 p-3 text-left font-sans text-sm leading-6 tracking-normal">
+                  <span className="block text-xs opacity-75">从这里回到《{findDocumentById(item.docId)?.title}》 ↗</span>
+                  {item.question}
+                </button>
+              ))}
+              {discovery?.id === block.id && !incoming.has(block.id) &&
+                !annotationsByParagraphId[block.id]?.some(a => a.sourceDocId === discovery.hit.docId) && (
+                  <Rediscovery key={currentReadingDocumentId + discovery.hit.docId} hit={discovery.hit}
+                    save={question => saveConnection(block.id, question, discovery.hit)} jump={jumpToRecall} />
+                )}
+              </Fragment>
             );
           })}
           {isProgressiveReaderRenderEnabled && !isProgressiveReaderRenderComplete ? (
@@ -4068,7 +4135,11 @@ export default function Reader({
               </button>
             </div>
             {isRecallOpen && currentReadingDocumentId ? (
-              <RecallPicker key={pendingSelection.paragraphId + pendingSelection.text}
+              <RecallPicker nearby={nearby} onConnect={(question, hit) => {
+                  const ok = saveConnection(pendingSelection.paragraphId, question, hit);
+                  if (ok) clearPendingSelection();
+                  return ok;
+                }} key={pendingSelection.paragraphId + pendingSelection.text}
                 onIdea={(question, idea) => saveIdea(pendingSelection.paragraphId, question || pendingSelection.text, idea)}
                 documents={documents} docId={currentReadingDocumentId} text={pendingSelection.text}
                 onSave={(question, source) => {

@@ -14,6 +14,7 @@ export type ReaderAnnotation = {
   kind: ReaderAnnotationKind;
   sourceDocId?: string;
   sourceTitle?: string;
+  via?: string;
   selectedText: string;
   note: string;
   question: string;
@@ -63,6 +64,7 @@ const normalizeAnnotation = (value: unknown): ReaderAnnotation | null => {
     ...(candidate.kind === 'recall' && typeof candidate.sourceDocId === 'string' ? {
       sourceDocId: candidate.sourceDocId,
       sourceTitle: clampText(candidate.sourceTitle),
+      via: clampText(candidate.via),
     } : {}),
     question: clampText(candidate.question),
     createdAt:
@@ -139,6 +141,7 @@ export const addReaderAnnotation = (input: {
   kind: ReaderAnnotationKind;
   sourceDocId?: string;
   sourceTitle?: string;
+  via?: string;
   selectedText?: string;
   note?: string;
   question?: string;
@@ -158,6 +161,7 @@ export const addReaderAnnotation = (input: {
     ...(input.kind === 'recall' && typeof input.sourceDocId === 'string' ? {
       sourceDocId: input.sourceDocId,
       sourceTitle: clampText(input.sourceTitle),
+      via: clampText(input.via),
     } : {}),
     question: clampText(input.question),
     createdAt: new Date().toISOString(),
@@ -184,6 +188,9 @@ export const addReaderAnnotation = (input: {
   });
   return persisted ? annotation : null;
 };
+
+export const incomingRecalls = (docId: string) =>
+  readState().annotations.filter(item => item.kind === 'recall' && item.sourceDocId === docId);
 
 export const listReaderAnnotationsByDoc = (docId: string): ReaderAnnotation[] =>
   readState()

@@ -4,7 +4,7 @@ import { chromium } from 'playwright';
 const browser = await chromium.launch({ channel: 'chrome' });
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 page.setDefaultTimeout(7000);
-const url = 'http://127.0.0.1:5178/';
+const url = 'http://127.0.0.1:5181/';
 await page.route('**/*', route => route.request().url().startsWith(url) ? route.continue() : route.abort());
 const openExercise = async () => {
   await page.goto(url);
@@ -29,7 +29,7 @@ try {
   await page.getByText('超级联想', { exact: true }).click();
   await page.getByLabel('联想问题').fill('之前记过的 traditional culture 例句？');
   await page.getByText('查找', { exact: true }).click();
-  await page.getByRole('button', { name: /保存联想.*Short films/ }).first().click();
+  await page.getByRole('button', { name: /Short films.*留下双向联想/ }).first().click();
   await paragraph.locator('summary').waitFor();
   await openExercise();
   await paragraph.locator('summary').click();

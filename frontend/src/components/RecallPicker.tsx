@@ -1,10 +1,10 @@
 import { getOrCreateDeviceUUID } from '../utils/device';
-import { Exploration } from './Exploration';
+import { Exploration, type ConnectionProps } from './Exploration';
 import { useState } from 'react';
 import { searchRecall, type RecallSource } from '../offline/recall';
 import type { DocumentItem } from '../types/document';
 
-type Props = {
+type Props = ConnectionProps & {
   documents: DocumentItem[];
   docId: string;
   text: string;
@@ -12,7 +12,7 @@ type Props = {
   onSave: (question: string, source: RecallSource) => void;
 };
 
-export function RecallPicker({ documents, docId, text, onSave, onIdea }: Props) {
+export function RecallPicker({ documents, docId, text, onSave, onIdea, nearby, onConnect }: Props) {
   const [question, setQuestion] = useState('');
   const [hits, setHits] = useState(() => searchRecall(documents, docId, getOrCreateDeviceUUID(), text, ''));
   const [searched, setSearched] = useState('');
@@ -29,7 +29,15 @@ export function RecallPicker({ documents, docId, text, onSave, onIdea }: Props) 
           className="min-w-0 flex-1 rounded-xl border border-current/20 bg-transparent px-3" />
         <button className="rounded-xl bg-[#6B46C1] px-4 py-2 text-white">查找</button>
       </form>
-      <Exploration key={question} docId={docId} context={text} question={question}
+      {question === searched && nearby?.(text + ' ' + searched).filter(item => item.via).slice(0, 1).map(hit => (
+        <button key={hit.docId} className="mt-3 block w-full rounded-xl bg-teal-500/10 p-3 text-left"
+          onClick={() => onConnect(question || hit.reason, hit)}>
+          <strong className="block">{hit.reason} · 经由《{hit.via!.title}》</strong>
+          {hit.excerpt}
+          <span className="block font-semibold">留下双向联想 ＋</span>
+        </button>
+      ))}
+      <Exploration nearby={nearby} onConnect={onConnect} key={question} docId={docId} context={text} question={question}
         onSave={idea => onIdea(question, idea)} />
       <div className="mt-2 max-h-[32vh] overflow-y-auto overscroll-contain">
         {question !== searched ? <p>点击查找以更新结果</p> : hits.length === 0 ?

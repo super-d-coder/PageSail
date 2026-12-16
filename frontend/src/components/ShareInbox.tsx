@@ -13,11 +13,20 @@ const receiver = registerPlugin<{
 }>('PageSailShare');
 
 export function ShareInbox() {
+  const lab = import.meta.env.VITE_READER_LAB === 'true';
   const [items, setItems] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [saved, setSaved] = useState(false);
   useEffect(() => {
+    if (lab) {
+      const simulate = async () => {
+        const { shareExample } = await import('../lib/labShares');
+        setItems(previous => [...previous, shareExample]);
+      };
+      window.addEventListener('pagesail:share-example', simulate);
+      return () => window.removeEventListener('pagesail:share-example', simulate);
+    }
     if (Capacitor.getPlatform() !== 'android') return;
     const listener = receiver.addListener('share', ({ text, title }) => {
       if (!text.trim()) return;
@@ -39,7 +48,11 @@ export function ShareInbox() {
     setBusy(true);
     const draft = { title: deriveTextDocumentTitle(text), raw_content: text.trim() };
     try {
-      if (!navigator.onLine) {
+      if (lab) {
+        (await import('../lib/labShares')).saveLabShare(draft);
+        await useAppStore.getState().fetchDocuments({ silent: true });
+        setMessage('已存入当前浏览器。去读价格案例，试试查找「补一行日志」。');
+      } else if (!navigator.onLine) {
         if (link) enqueuePendingLinkImport({ url: link });
         else enqueuePendingTextDraft(draft);
         useAppStore.getState().refreshPendingUploadCount();
@@ -70,10 +83,10 @@ export function ShareInbox() {
         {!saved && <>
           <textarea className="h-32 w-full rounded-xl bg-slate-50 p-3" value={text} disabled={busy}
             onChange={e => setItems([e.target.value, ...items.slice(1)])} />
-          <p>可补充关键词，方便以后联想。保存会同步到云端，不会下载视频。</p>
+          <p>{lab ? '模拟安卓分享 · 示例链接，仅存于此浏览器。' : '可补充关键词，方便以后联想。保存会同步到云端，不会下载视频。'}</p>
           <button disabled={busy || !text.trim()} onClick={() => void save(null)}
             className="w-full rounded-xl bg-violet-700 p-3 text-white">保存分享内容</button>
-          {url && <button disabled={busy} className="w-full text-violet-700" onClick={() => void save(url)}>
+          {!lab && url && <button disabled={busy} className="w-full text-violet-700" onClick={() => void save(url)}>
             仅提取网页正文 · {new URL(url).hostname}
           </button>}
         </>}

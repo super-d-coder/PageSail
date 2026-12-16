@@ -1,3 +1,4 @@
+import { ExperienceShelf } from '../components/ExperienceShelf';
 import { sheetMotion } from '../lib/sheetMotion';
 import { HomeCreateMenu } from '../components/HomeCreateMenu';
 import { startVoiceRippleMeter } from '../lib/voiceRippleMeter';
@@ -2248,6 +2249,9 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       </div>
 
       {/* Article List */}
+      {import.meta.env.DEV && !isDocumentsLoading && activeCategory === '全部' && !isSearchExpanded && (
+        <ExperienceShelf docs={documents} open={id => void openDocumentById(id)} />
+      )}
       <div className="library-notices">
       {latestReplaySummary ? (
         <div className="mb-4 mx-1">

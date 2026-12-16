@@ -1,0 +1,23 @@
+import { getOrCreateDeviceUUID } from '../utils/device';
+import type { DocumentItem } from '../types/document';
+
+const key = () => 'pagesail.lab.shares:' + getOrCreateDeviceUUID();
+export const shareExample = '分享摘录 · 迟到的请求\n\n如果只允许再补一行日志，应该记录每次回填缓存的时刻和读取到的价格版本。这样可以找到最后一次覆盖缓存的请求。\n\nhttps://example.org/notes/cache';
+
+export function readLabShares(): DocumentItem[] {
+  try {
+    const docs = JSON.parse(localStorage.getItem(key()) || '[]');
+    return Array.isArray(docs) ? docs.filter(doc => doc?.device_uuid === getOrCreateDeviceUUID()) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLabShare(draft: { title: string; raw_content: string }) {
+  const previous = readLabShares();
+  if (previous.some(doc => doc.raw_content === draft.raw_content)) return;
+  localStorage.setItem(key(), JSON.stringify([{
+    ...draft, id: crypto.randomUUID(), device_uuid: getOrCreateDeviceUUID(),
+    document_type: 'text', parse_status: 'ready', created_at: new Date().toISOString(),
+  }, ...previous]));
+}

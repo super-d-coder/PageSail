@@ -13,13 +13,13 @@ const lookup = async q=>{
   await page.getByRole('searchbox').fill(q);
 };
 try {
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await click('快速收藏');
   await page.getByLabel('分享内容',{exact:true}).fill('课堂片段：登记每次回填的版本号 https://example.org/notes');
   await click('保存分享内容');
   await click('立即阅读');
   await page.locator('[data-rag-paragraph]').filter({hasText:'登记每次'}).first().waitFor();
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await lookup('登记每次');
   await page.getByRole('dialog').getByText(/课堂片段/).first().waitFor();
   await page.getByRole('searchbox').fill('粽子');
@@ -30,7 +30,7 @@ try {
   await page.getByRole('dialog').getByText(/水的旅行/).waitFor();
   await page.getByRole('dialog').getByText(/水的旅行/).click();
   await page.waitForFunction(() => Array.from(document.images).some(img => img.src.endsWith('/water-cycle.svg') && img.naturalWidth > 0));
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await click('追查旧价格');
   const qa = page.getByRole('button',{name:'AI 问答',exact:true});
   await qa.click();

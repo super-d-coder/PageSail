@@ -1,3 +1,4 @@
+import { classic } from './lib/quietMode';
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, startTransition, lazy, Suspense } from 'react';
 import { flushSync } from 'react-dom';
 import { TabletSidebar } from './components/TabletSidebar';
@@ -384,9 +385,9 @@ export default function App() {
           className="hidden"
         />
       )}
-      {!['reader', 'player', 'tree'].includes(currentView) && <TabletSidebar collapsed={sidebarCollapsed} onCollapse={setSidebarCollapsed} view={currentView} navigate={navigateTo} about={() => showAbout(true)} />}
+      {(classic || currentView !== 'home') && !['reader', 'player', 'tree'].includes(currentView) && <TabletSidebar collapsed={sidebarCollapsed} onCollapse={setSidebarCollapsed} view={currentView} navigate={navigateTo} about={() => showAbout(true)} />}
       <div className="page-content" data-fallback-motion={typeof document.startViewTransition !== 'function'} data-view={currentView}>
-      {(currentView === 'home' || (currentView === 'reader' && readerOrigin.current === 'home')) && <Home onNavigate={navigateTo} isAboutOpen={aboutOpen} setIsAboutOpen={showAbout} />}
+      {(currentView === 'home' || (currentView === 'reader' && readerOrigin.current === 'home')) && <Home active={currentView === 'home'} onNavigate={navigateTo} isAboutOpen={aboutOpen} setIsAboutOpen={showAbout} />}
       <Suspense fallback={<RouteFallback />}>
         {currentView === 'reader' && <Reader onNavigate={navigateTo} onBack={requestBack} />}
         {currentView === 'player' && <Player onNavigate={navigateTo} onBack={requestBack} />}

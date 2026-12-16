@@ -5,7 +5,7 @@ import type { DocumentItem } from '../types/document';
 import { createDocument } from '../api/documents';
 import { useAppStore } from '../store/useAppStore';
 
-export function ExperienceShelf({ docs, open }: { docs: DocumentItem[]; open: (id: string) => void }) {
+export function ExperienceShelf({ docs, open, onShare }: { onShare?:()=>void; docs: DocumentItem[]; open: (id: string) => void }) {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const lab = import.meta.env.VITE_READER_LAB === 'true';
@@ -54,7 +54,7 @@ export function ExperienceShelf({ docs, open }: { docs: DocumentItem[]; open: (i
           <button className="flex items-center justify-center gap-1 rounded-xl border border-white/40 px-1 py-3 text-sm sm:px-4 font-semibold"
             onClick={() => open(find(samples[3].title)!.id)}><Languages size={16}/>找回一句英语</button>
           {lab && <button className="col-span-2 py-2 text-sm text-violet-100 underline underline-offset-4 sm:px-3"
-            onClick={() => window.dispatchEvent(new Event('pagesail:share-example'))}>模拟收到分享</button>}
+            onClick={() => { onShare?.(); window.dispatchEvent(new Event('pagesail:share-example')); }}>模拟收到分享</button>}
         </div> : !lab && <button disabled={busy} className="rounded-xl bg-white px-4 py-2 text-sm text-teal-900" onClick={install}>
           {busy ? message : '添加体验资料'}
         </button>}

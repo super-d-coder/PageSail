@@ -31,7 +31,7 @@ await page.addInitScript(() => {
   };
 });
 try {
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await page.waitForFunction(()=>typeof window.share==='function');
   await page.evaluate(()=>{
     window.share({token:'cancel',mime:'application/pdf'});

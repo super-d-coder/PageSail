@@ -7,7 +7,7 @@ page.setDefaultTimeout(7000);
 const url = 'http://127.0.0.1:5181/';
 await page.route('**/*', route => route.request().url().startsWith(url) ? route.continue() : route.abort());
 const openExercise = async () => {
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await page.getByText('翻译练习', { exact: true }).first().click();
   await page.locator('[data-rag-paragraph]').first().waitFor();
 };
@@ -48,7 +48,7 @@ try {
   await page.getByLabel('联想问题').fill('外婆的节日餐桌如何写成英文？');
   await page.getByText('先记下问题，之后再找原文').click();
   await paragraph.getByText('待补原文',{exact:false}).waitFor();
-  await page.goto(url);
+  await page.goto(url+'?classic=1');
   await page.getByText('快速收藏').click();
   await page.getByLabel('分享内容',{exact:true}).fill('外婆的节日餐桌。At every family gathering, Grandma sets an extra place at the table.');
   await page.getByText('保存分享内容',{exact:true}).click();

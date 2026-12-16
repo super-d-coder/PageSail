@@ -1,3 +1,5 @@
+import { QuietLibrary } from '../components/QuietLibrary';
+import { classic } from '../lib/quietMode';
 import { ExperienceShelf } from '../components/ExperienceShelf';
 import { sheetMotion } from '../lib/sheetMotion';
 import { HomeCreateMenu } from '../components/HomeCreateMenu';
@@ -242,7 +244,7 @@ const formatRelativeDateTime = (value: string | null | undefined): string => {
 
 const Practice = lazy(() => import('../practice/Practice'));
 
-export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNavigate: (view: AppView) => void; isAboutOpen: boolean; setIsAboutOpen: (open: boolean) => void }) {
+export default function Home({ active, onNavigate, isAboutOpen, setIsAboutOpen }: { active?: boolean; onNavigate: (view: AppView) => void; isAboutOpen: boolean; setIsAboutOpen: (open: boolean) => void }) {
   const [historyFirst, setHistoryFirst] = useState(false);
   const [readyImport, setReadyImport] = useState('');
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
@@ -2115,10 +2117,19 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
 
   return (
     <div
-      onTouchStart={handleHomeTouchStart}
-      onTouchEnd={handleHomeTouchEnd}
-      className={cn("tablet-home min-h-screen pb-24 px-4 pt-12 relative transition-colors duration-700", isDarkMode ? "bg-[#151518]" : "bg-[#F9F8F6]")}
+      onTouchStart={classic ? handleHomeTouchStart : undefined}
+      onTouchEnd={classic ? handleHomeTouchEnd : undefined}
+      className={cn(classic ? "tablet-home min-h-screen pb-24 px-4 pt-12 relative transition-colors duration-700" : "tablet-home quiet-home min-h-screen relative", isDarkMode ? "bg-[#151518]" : "bg-[#F9F8F6]")}
     >
+      {!classic ? <>
+        <QuietLibrary docs={visibleDocuments} active={!!active} dark={isDarkMode} loading={isDocumentsLoading} navigate={onNavigate}
+          open={id=>void openDocumentById(id)} manage={(doc, anchor)=>{setManageAnchor(anchor);setManagedDocument(doc);}}
+          create={panel=>panel==='voice' ? openVoicePanel() : setFabPanel(panel)}
+          search={history=>{setHistoryFirst(history);setIsSearchExpanded(true);}}
+          toggleTheme={toggleTheme} about={()=>setIsAboutOpen(true)} />
+        {isSearchExpanded && <LibraryLookup historyFirst={historyFirst} docs={visibleDocuments} dark={isDarkMode}
+          close={()=>setIsSearchExpanded(false)} open={async (...args)=>{setIsSearchExpanded(false);await openDocumentById(...args);}} />}
+      </> : <>
       {/* Header with Fluid Search */}
       <header className="relative flex justify-between items-center mb-8 h-10">
             <div
@@ -2253,8 +2264,15 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       {import.meta.env.DEV && !isDocumentsLoading && activeCategory === '全部' && !isSearchExpanded && (
         <ExperienceShelf docs={documents} open={id => void openDocumentById(id)} />
       )}
+      </>}
+      {!classic && readyImport && visibleDocuments.some(doc=>doc.id===readyImport) &&
+        <div className="fixed bottom-6 left-1/2 z-40 flex w-[min(92vw,460px)] -translate-x-1/2 items-center gap-3 rounded-2xl bg-slate-800 p-4 text-sm text-white shadow-lg">
+          <span className="flex-1 truncate">导入完成 · {findDocumentById(readyImport)?.title}</span>
+          <button onClick={()=>{void openDocumentById(readyImport);setReadyImport('');}}>立即阅读</button>
+          <button aria-label="稍后再读" onClick={()=>setReadyImport('')}><X size={16}/></button>
+        </div>}
       <div className="library-notices">
-      {latestReplaySummary ? (
+      {latestReplaySummary && (classic || latestReplaySummary.failedCount > 0) ? (
         <div className="mb-4 mx-1">
           <StatusCard
             isDarkMode={isDarkMode}
@@ -2384,7 +2402,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             }}
           />
         </div>
-      ) : filteredDocuments.length === 0 ? (
+      ) : !classic ? null : filteredDocuments.length === 0 ? (
         <div className="mx-1">
           <StatusCard
             isDarkMode={isDarkMode}
@@ -2491,10 +2509,10 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
         ) : null}
       </AnimatePresence>
 
-      <HomeCreateMenu isDarkMode={isDarkMode} onSelect={(panel) => {
+      {classic && <HomeCreateMenu isDarkMode={isDarkMode} onSelect={(panel) => {
         if (panel === 'voice') openVoicePanel();
         else setFabPanel(panel);
-      }} />
+      }} />}
 
       {/* Shared Backdrop for Panels */}
       <AnimatePresence>
@@ -2873,13 +2891,13 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
               <div className="flex items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className={cn("text-[11px] uppercase tracking-[0.28em]", isDarkMode ? "text-gray-500" : "text-gray-400")}>
-                    Article Control
+                    资料管理
                   </div>
                   <h3 className={cn("mt-2 line-clamp-2 text-lg font-semibold leading-7", isDarkMode ? "text-gray-100" : "text-gray-900")}>
                 {formatReadableDocumentTitle(managedDocument.title, managedDocument.source_url)}
                   </h3>
                   <p className={cn("mt-2 text-sm leading-6", isDarkMode ? "text-gray-400" : "text-gray-600")}>
-                    先选择你要清理的是当前设备空间，还是要永久删除云端文章。
+                    从本机移除后仍可恢复，删除云端资料会影响所有设备。
                   </p>
                 </div>
                 <button

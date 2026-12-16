@@ -1,3 +1,6 @@
+import { classic } from '../lib/quietMode';
+import { scheduledFor } from '../lib/exploration';
+import { Ellipsis as ReaderMore, ChevronDown as ExpandIdeas } from 'lucide-react';
 import { Fragment } from 'react';
 import { Rediscovery } from '../components/Rediscovery';
 import { buildConnections, type Connection } from '../offline/connections';
@@ -1282,6 +1285,7 @@ export default function Reader({
     ttsPreferences,
   } = useAppStore();
   const isDarkMode = theme === 'dark';
+  const moreTools = useRef<HTMLDialogElement>(null);
   const [isTypographyOpen, setIsTypographyOpen] = useState(false);
   const insightTriggerRef = useRef<HTMLElement | null>(null);
   const [insightAnchor, setInsightAnchor] = useState<DOMRect | null>(null);
@@ -1292,7 +1296,7 @@ export default function Reader({
     return () => window.removeEventListener('resize', update);
   }, [isInsightOpen]);
 
-  const [isOutlineOpen, setIsOutlineOpen] = useState(() => window.matchMedia('(min-width: 1000px) and (orientation: landscape)').matches);
+  const [isOutlineOpen, setIsOutlineOpen] = useState(() => classic && window.matchMedia('(min-width: 1000px) and (orientation: landscape)').matches);
   const [sourceJumpNotice, setSourceJumpNotice] = useState<string | null>(null);
   const sourceJumpNoticeTimerRef = useRef<number | null>(null);
   const [annotations, setAnnotations] = useState<ReaderAnnotation[]>([]);
@@ -3796,7 +3800,7 @@ export default function Reader({
         <span className={`text-sm font-medium truncate max-w-[200px] ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>{readingTitle}</span>
         
         <div className="relative flex shrink-0 items-center gap-1">
-          <button type="button" aria-label="AI 问答" aria-expanded={isReaderQaOpen} data-reader-tool
+          {classic && <button type="button" aria-label="AI 问答" aria-expanded={isReaderQaOpen} data-reader-tool
             className={cn('flex items-center gap-1 rounded-full px-2 py-2.5 text-xs font-semibold', isDarkMode ? 'text-violet-200' : 'text-[#6B46C1]')}
             onClick={() => {
               setIsTypographyOpen(false);
@@ -3804,7 +3808,7 @@ export default function Reader({
               setReaderQaOpen(!isReaderQaOpen);
             }}>
             <MessageCircle size={17}/>AI<span className="hidden sm:inline">问答</span>
-          </button>
+          </button>}
           {readingBlocks.length > 0 && (
             <button
               onClick={() => {
@@ -3832,12 +3836,26 @@ export default function Reader({
           >
             <Type className={`w-5 h-5 ${isDarkMode ? 'text-gray-300' : 'text-gray-800'}`} />
           </button>
-          <button
+          {classic ? <button
             onClick={() => void handleOpenPodcast()}
             className={`p-2 -mr-2 rounded-full transition-colors ${isDarkMode ? 'hover:bg-gray-800/50' : 'hover:bg-gray-200/50'}`}
           >
             <Headphones className={`w-5 h-5 ${isDarkMode ? 'text-gray-300' : 'text-gray-800'}`} />
-          </button>
+          </button> : <>
+            <button aria-label="更多阅读工具" className="p-2" onClick={() => moreTools.current?.showModal()}><ReaderMore size={21}/></button>
+            <dialog ref={moreTools} aria-label="阅读工具" onClick={e=>{if (e.target===e.currentTarget) moreTools.current?.close();}}
+              className={cn('m-auto w-[min(90vw,350px)] rounded-3xl p-0 shadow-xl backdrop:bg-black/30',isDarkMode?'bg-[#24242c] text-white':'bg-white text-slate-800')}>
+              <div className="space-y-2 p-5 text-sm">
+                <div className="flex items-center justify-between"><b>阅读工具</b><button aria-label="关闭阅读工具" onClick={()=>moreTools.current?.close()}><X size={18}/></button></div>
+                <button className="flex w-full items-center gap-3 rounded-xl p-3 hover:bg-violet-400/10" onClick={()=>{
+                  moreTools.current?.close(); setIsOutlineOpen(false); setIsTypographyOpen(false); setReaderQaOpen(true);
+                }}><MessageCircle size={18}/>AI 问答</button>
+                <button className="flex w-full items-center gap-3 rounded-xl p-3 hover:bg-violet-400/10" onClick={()=>{
+                  moreTools.current?.close();void handleOpenPodcast();
+                }}><Headphones size={18}/>听文章</button>
+              </div>
+            </dialog>
+          </>}
 
           {/* Outline Popover */}
           <AnimatePresence>
@@ -3974,10 +3992,12 @@ export default function Reader({
           </a>
         )}
         {currentReadingDocumentId && !degradedNotice && readingSourceContent && readingBlocks.length > 0 && (
+          <ReaderIdeas key={currentReadingDocumentId} id={currentReadingDocumentId}>
           <Exploration nearby={nearby} onConnect={(question, hit) => saveConnection(readingBlocks[0].id, question, hit)}
             key={currentReadingDocumentId} docId={currentReadingDocumentId}
             context={readingSourceContent}
             onSave={(idea,intent) => saveIdea(readingBlocks[0].id, intent, idea)} />
+          </ReaderIdeas>
         )}
         {degradedNotice ? (
           <DegradedNoticeCard notice={degradedNotice} sourceUrl={webSourceUrl} isDarkMode={isDarkMode} />
@@ -4218,7 +4238,7 @@ export default function Reader({
               <div className="mt-2 flex items-center gap-2">
                 <button type="button" onClick={() => setRecallOpen(true)}
                   className="h-9 flex-1 rounded-xl bg-[#6B46C1] text-xs font-medium text-white">
-                  超级联想
+                  {classic ? '超级联想' : '联想'}
                 </button>
                 <button
                   type="button"
@@ -4593,4 +4613,16 @@ export default function Reader({
       </AnimatePresence>
     </div>
   );
+}
+
+function ReaderIdeas({id,children}:{id:string;children:React.ReactNode}) {
+  const [expanded,setExpanded] = useState(()=>scheduledFor(id));
+  if (classic) return <>{children}</>;
+  return <div className="my-3 font-sans text-sm tracking-normal">
+    <button aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}
+      className="flex w-fit items-center gap-2 rounded-full bg-violet-400/10 px-3 py-2 text-xs font-medium">
+      <Sparkles size={14}/>联想<ExpandIdeas size={13} className={expanded?'rotate-180':''}/>
+    </button>
+    <div hidden={!expanded}>{children}</div>
+  </div>;
 }

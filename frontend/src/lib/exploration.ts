@@ -41,3 +41,5 @@ export function takeExploration(docId: string) {
   pending = null;
   return true;
 }
+
+export function scheduledFor(docId:string) { return pending === docId; }

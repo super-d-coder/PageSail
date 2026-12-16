@@ -9,7 +9,7 @@ await page.route('**/*',r=>r.request().url().startsWith(url)?r.continue():r.abor
 const click = t=>page.getByText(t,{exact:true}).first().click();
 const shot = name=>page.screenshot({path:'artifacts/'+name+'.png',animations:'disabled'});
 try{
- await page.goto(url);
+ await page.goto(url+'?classic=1');
  await page.getByText('追查旧价格').waitFor();
  await shot('shelf');
  await click('追查旧价格');
@@ -28,12 +28,12 @@ try{
  assert.match(await page.locator('summary').first().innerText(),/哪一次/);
  await click('找可对照的资料');
  await page.getByText('把问题和原文连起来').first().waitFor();
- await page.goto(url);
+ await page.goto(url+'?classic=1');
  await click('找回一句英语');
  await click('看看当时存了什么');
  await shot('english');
  assert.match(await page.locator('blockquote').first().innerText(),/Short films/);
- await page.goto(url);
+ await page.goto(url+'?classic=1');
  await click('模拟收到分享');
  await click('保存分享内容');
  await click('稍后再读');

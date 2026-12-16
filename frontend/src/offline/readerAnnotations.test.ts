@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import {
   __resetReaderAnnotationsForTests,
-  addReaderAnnotation,
+  addReaderAnnotation, attachMemorySource, listReadingMemories,
   countReaderAnnotations,
   isReaderAnnotationLimitReached,
   listReaderAnnotationsByDoc,
@@ -288,4 +288,20 @@ test('联想保留问题、选区、来源和原句，删除当前文档后清�
   assert.deepEqual(listReaderAnnotationsByDoc('exercise'), [saved]);
   removeReaderAnnotationsByDoc('exercise');
   assert.equal(countReaderAnnotations(), 0);
+});
+
+test('从待查问题补连原文，保留问题和最初的想法，隐藏的起点不出现', () => {
+  const item = addReaderAnnotation({kind:'qa_excerpt',docId:'one',paragraphId:'para',paragraphIndex:0,
+    paragraphPreview:'具体的事',question:'怎么写？',note:'记录细节'});
+  assert.ok(item);
+  const source = {docId:'two',title:'课堂',excerpt:'第一只粽子留给谁'};
+  assert.equal(attachMemorySource(item.id,{...source,docId:'one'}),false);
+  assert.ok(attachMemorySource(item.id,source));
+  assert.equal(attachMemorySource(item.id,source),false);
+  assert.deepEqual(listReadingMemories(new Set(['two'])),[]);
+  const [linked] = listReadingMemories(new Set(['one']));
+  assert.equal(linked.originalIdea,'记录细节');
+  assert.equal(linked.note,source.excerpt);
+  assert.equal(linked.question,'怎么写？');
+  assert.equal(linked.sourceDocId,'two');
 });

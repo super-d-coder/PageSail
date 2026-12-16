@@ -15,6 +15,7 @@ export type ReaderAnnotation = {
   sourceDocId?: string;
   sourceTitle?: string;
   via?: string;
+  originalIdea?: string;
   selectedText: string;
   note: string;
   question: string;
@@ -65,6 +66,7 @@ const normalizeAnnotation = (value: unknown): ReaderAnnotation | null => {
       sourceDocId: candidate.sourceDocId,
       sourceTitle: clampText(candidate.sourceTitle),
       via: clampText(candidate.via),
+      originalIdea: clampText(candidate.originalIdea),
     } : {}),
     question: clampText(candidate.question),
     createdAt:
@@ -231,3 +233,22 @@ export const __resetReaderAnnotationsForTests = (): void => {
   }
   window.localStorage.removeItem(buildScopedKey());
 };
+
+/** Return only records whose originating document is visible on this device. */
+export const listReadingMemories = (visible: Set<string>) =>
+  readState().annotations.filter(item => visible.has(item.docId) &&
+    (item.kind === 'recall' || item.kind === 'qa_excerpt'))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+export function attachMemorySource(id: string, source: {docId:string; title:string; excerpt:string}) {
+  const state = readState();
+  const item = state.annotations.find(entry => entry.id === id);
+  if (!item || item.kind !== 'qa_excerpt' || item.docId === source.docId || !source.excerpt.trim()) return false;
+  const updated: ReaderAnnotation = {
+    ...item, kind:'recall', originalIdea:item.note === '待补原文' ? undefined : item.note,
+    selectedText:item.selectedText || item.paragraphPreview,
+    sourceDocId:source.docId, sourceTitle:clampText(source.title), note:clampText(source.excerpt),
+    via:'手动关联 · 原记录 ' + item.createdAt.slice(0,10),
+  };
+  return writeState({...state, annotations:state.annotations.map(entry => entry.id === id ? updated : entry)});
+}

@@ -26,7 +26,7 @@ import { getDocumentReadBlockReason } from '../lib/documentReadiness';
 import { formatReadableDocumentTitle } from '../lib/documentTitle';
 import { nextHomeArticleLimit, shouldOpenHomeDrawerFromSwipe, shouldShowHomeScrollTop } from '../lib/homeInteraction';
 import { getHomeGreeting, pickHomeGreetingQuote } from '../lib/homeGreeting';
-import { searchDocuments } from '../lib/documentSearch';
+import { LibraryLookup } from '../components/LibraryLookup';
 import {
   getUserWebUrlIdentity,
   normalizeUserWebUrlInput,
@@ -248,7 +248,6 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     title: getHomeGreeting(),
     quote: pickHomeGreetingQuote(),
   }));
-  const [searchQuery, setSearchQuery] = useState('');
   const [isExtractingLink, setIsExtractingLink] = useState(false);
   const [autoExplore, setAutoExplore] = useState(false);
   const explorationOption = (
@@ -1785,7 +1784,7 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     input.click();
   };
 
-  const openDocumentById = async (docId: string) => {
+  const openDocumentById = async (docId: string, excerpt = '', paragraphId?: string | null, paragraphIndex = 0) => {
     let matched = findDocumentById(docId);
     if (!matched) {
       try {
@@ -1811,7 +1810,9 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       }
       setCurrentReadingDocument(detailedDocument);
       const saved = getReadingProgressByDocId(docId);
-      if (saved && saved.paragraphIndex > 0) {
+      if (excerpt || paragraphId) {
+        setPendingWormholeTarget({ docId, paragraphId, paragraphIndex, paragraphPreview: excerpt, triggeredAt: Date.now() });
+      } else if (saved && saved.paragraphIndex > 0) {
         setPendingWormholeTarget({
           docId,
           resumeReading: true,
@@ -2038,7 +2039,6 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
   const canRestoreVectors = canAttemptAutoNetwork();
   const hiddenDocumentIdSet = new Set(hiddenDocumentIds);
   const visibleDocuments = documents.filter((document) => !hiddenDocumentIdSet.has(document.id));
-  const searchMatches = searchDocuments(visibleDocuments, searchQuery);
   const filteredDocuments = filterDocumentsByActiveCategory(visibleDocuments, activeCategory);
   const continueReadingDoc =
     continueReadingEntry &&
@@ -2124,53 +2124,12 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
                 <span className="home-quote text-[18px] leading-6">{homeGreeting.quote}</span>
               </h1>
             </div>
-          {isSearchExpanded && (
-            <div className="library-search absolute right-0 z-20 flex h-12 w-full items-center">
-              <div className="relative w-full h-full flex items-center">
-                <Search className="absolute left-4 w-4 h-4 text-gray-400" />
-                <input
-                  autoFocus
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜索文档标题和已同步内容..."
-                  className={`w-full h-full rounded-2xl pl-11 pr-11 text-[14px] outline-none shadow-[0_8px_30px_rgba(0,0,0,0.08)] transition-colors duration-700 ${isDarkMode ? 'bg-[#1C1C1E] text-gray-100 placeholder:text-gray-600' : 'bg-white text-gray-900 placeholder:text-gray-300'}`}
-                />
-                <button 
-                  onClick={() => {
-                    setIsSearchExpanded(false);
-                    setSearchQuery('');
-                  }}
-                  className={`absolute right-3 p-1.5 rounded-full transition-colors ${isDarkMode ? 'hover:bg-gray-800' : 'hover:bg-gray-100'}`}
-                >
-                  <X className="w-4 h-4 text-gray-400" />
-                </button>
-              </div>
-              
-              {/* Search Dropdown */}
-              <AnimatePresence>
-                {searchQuery && (
-                  <motion.div 
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 10 }}
-                    className={`search-results absolute top-14 left-0 right-0 backdrop-blur-xl rounded-2xl shadow-[0_20px_40px_rgba(0,0,0,0.1)] border p-4 flex flex-col gap-5 transition-colors duration-700 ${isDarkMode ? 'bg-[#1C1C1E]/90 border-gray-800' : 'bg-white/90 border-gray-100'}`}
-                  >
-                    <div>
-                      <h3 className={`text-[10px] font-bold uppercase tracking-widest mb-2 px-2 ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>匹配的文档</h3>
-                      {searchMatches.length === 0 ? (
-                        <p className="px-2 py-2 text-xs text-gray-500">没有找到已同步的匹配文档</p>
-                      ) : searchMatches.map((item) => (
-                        <button key={item.id} type="button" onClick={() => void openDocumentById(item.id)} className={`w-full px-2 py-2 rounded-lg text-left text-[13px] ${isDarkMode ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-50 text-gray-700'}`}>
-                          {item.title}<small className="search-match">{item.title.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()) ? '标题' : item.source_file_name?.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()) ? '文件名' : '正文'}</small>
-                        </button>
-                      ))}
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          )}
+          {isSearchExpanded && <LibraryLookup docs={visibleDocuments} dark={isDarkMode}
+            close={() => setIsSearchExpanded(false)}
+            open={async (id, excerpt, paragraphId, paragraphIndex) => {
+              setIsSearchExpanded(false);
+              await openDocumentById(id, excerpt, paragraphId, paragraphIndex);
+            }} />}
 
         {!isSearchExpanded && (
           <motion.button 
@@ -2178,10 +2137,10 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             onClick={() => setIsSearchExpanded(true)}
-            aria-label="搜索文档"
+            aria-label="搜索资料与联想记录"
             className={`library-search-trigger p-2 rounded-full transition-colors z-10 absolute right-0 top-0 ${isDarkMode ? 'hover:bg-gray-800/50' : 'hover:bg-gray-200/50'}`}
           >
-            <span className="library-search-caption">搜索文档标题和已同步内容...</span>
+            <span className="library-search-caption">搜索资料与联想记录</span>
             <Search className={`w-5 h-5 stroke-[1.5] ${isDarkMode ? 'text-gray-300' : 'text-gray-400'}`} />
           </motion.button>
         )}
@@ -2263,6 +2222,12 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
         ))}
       </div>
 
+      <div className="mb-4 flex flex-wrap items-center gap-3 text-sm">
+        <button className="rounded-full bg-violet-700 px-4 py-2 font-medium text-white"
+          onClick={() => window.dispatchEvent(new Event('pagesail:quick-text'))}>＋ 快速收藏</button>
+        <button className="rounded-full bg-violet-400/10 px-4 py-2 font-medium"
+          onClick={() => setIsSearchExpanded(true)}>查资料 · 回看联想 ↗</button>
+      </div>
       {/* Article List */}
       {import.meta.env.VITE_PRACTICE === 'true' && (
         <button className="mb-5 rounded-xl bg-teal-800 px-5 py-3 font-semibold text-white"

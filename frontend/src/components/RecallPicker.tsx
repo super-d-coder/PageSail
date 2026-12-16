@@ -8,11 +8,12 @@ type Props = ConnectionProps & {
   documents: DocumentItem[];
   docId: string;
   text: string;
+  onQuestion: (question: string) => void;
   onIdea: (question: string, idea: string) => boolean;
   onSave: (question: string, source: RecallSource) => void;
 };
 
-export function RecallPicker({ documents, docId, text, onSave, onIdea, nearby, onConnect }: Props) {
+export function RecallPicker({ documents, docId, text, onSave, onQuestion, onIdea, nearby, onConnect }: Props) {
   const [question, setQuestion] = useState('');
   const [hits, setHits] = useState(() => searchRecall(documents, docId, getOrCreateDeviceUUID(), text, ''));
   const [searched, setSearched] = useState('');
@@ -29,6 +30,8 @@ export function RecallPicker({ documents, docId, text, onSave, onIdea, nearby, o
           className="min-w-0 flex-1 rounded-xl border border-current/20 bg-transparent px-3" />
         <button className="rounded-xl bg-[#6B46C1] px-4 py-2 text-white">查找</button>
       </form>
+      {question.trim() && <button className="mt-2 py-1 font-semibold underline underline-offset-4"
+        onClick={() => onQuestion(question.trim())}>先记下问题，之后再找原文</button>}
       {question === searched && nearby?.(text + ' ' + searched).filter(item => item.via).slice(0, 1).map(hit => (
         <button key={hit.docId} className="mt-3 block w-full rounded-xl bg-teal-500/10 p-3 text-left"
           onClick={() => onConnect(question || hit.reason, hit)}>
@@ -38,7 +41,7 @@ export function RecallPicker({ documents, docId, text, onSave, onIdea, nearby, o
         </button>
       ))}
       <Exploration nearby={nearby} onConnect={onConnect} key={question} docId={docId} context={text} question={question}
-        onSave={idea => onIdea(question, idea)} />
+        onSave={(idea,intent) => onIdea(intent, idea)} />
       <div className="mt-2 max-h-[32vh] overflow-y-auto overscroll-contain">
         {question !== searched ? <p>点击查找以更新结果</p> : hits.length === 0 ?
           <p>没有匹配的原句。试试其他关键词，或先打开相关资料缓存正文。</p> :

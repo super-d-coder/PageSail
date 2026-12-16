@@ -14,13 +14,20 @@ export function articleSample(context: string) {
   return [text.slice(0, 158), text.slice(mid - 63, mid + 63), text.slice(-126)].join(' … ');
 }
 
-export async function explore(docId: string, context: string, question = '') {
+export const angles = {
+  '找盲点': '分别找隐含前提、反例和未验证的结论',
+  '补基础': '找理解材料前需补的概念，说明缺它容易误解什么',
+  '换场景': '找其他领域的具体应用，指出相似处和不能照搬的条件',
+};
+
+export type Angle = keyof typeof angles;
+export async function explore(docId: string, context: string, question = '', angle: Angle = '找盲点') {
   const result = await askReaderQaLocalFirst({
     current_doc_id: docId, current_paragraph_id: 'explore',
     current_paragraph_text: articleSample(context),
     neighbor_paragraphs: [], rag_hits: [],
-    question: '基于材料发散出三个值得查证的方向，分别关注隐含前提、反例和跨领域应用。每行用 1. 2. 3. 开头，提出具体问题、简述为什么值得查并给检索词。不虚构出处。' +
-      (question ? '重点关注：' + question.slice(0, 130) : ''),
+    question: Array.from('根据材料' + angles[angle] + '。给三个不同的探索方向，每行用1. 2. 3. 开头，写具体问题、补充线索和检索词。推测需标明，不虚构来源。' +
+      (question ? '围绕我的问题：' + question : '')).slice(0, 240).join(''),
     answer_length: 'detailed',
   });
   return splitDirections(result.answer);

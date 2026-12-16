@@ -68,6 +68,9 @@ export const fetchDocuments = async (options?: FetchDocumentsOptions) => {
     }
     offset += page.length;
   }
+  if (import.meta.env?.VITE_READER_LAB === 'true') {
+    documents.push(...(await import('../lib/labShares')).mediaExamples());
+  }
   return documents;
 };
 

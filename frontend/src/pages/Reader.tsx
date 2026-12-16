@@ -703,6 +703,7 @@ const ReaderBlockView = memo(function ReaderBlockView({
             {annotation.kind === 'recall' ? (
               <details>
                 <summary className="cursor-pointer font-medium">先回忆一下 · {annotation.question}</summary>
+                {annotation.originalIdea && <p>{annotation.originalIdea}</p>}
                 <span className="block opacity-75">「{annotation.selectedText}」{annotation.via && ' · ' + annotation.via}</span>
                 <p className="my-2 border-l-2 border-current/30 pl-3">{annotation.note}</p>
                 <button type="button" className="text-left font-semibold underline underline-offset-4"
@@ -1945,13 +1946,13 @@ export default function Reader({
     return best;
   }, [nearby, readingBlocks]);
 
-  const saveConnection = (id: string, question: string, hit: Connection) => {
+  const saveConnection = (id: string, question: string, hit: Connection, selection?: string) => {
     if (!currentReadingDocumentId) return false;
     const preview = readingTextByParagraphId.get(id) || '';
     const saved = addReaderAnnotation({
       kind: 'recall', docId: currentReadingDocumentId, paragraphId: id,
       paragraphIndex: resolveParagraphIndex(id), paragraphPreview: preview,
-      selectedText: preview.slice(0, 65), question, note: hit.excerpt,
+      selectedText: selection || preview.slice(0, 65), question, note: hit.excerpt,
       sourceDocId: hit.docId, sourceTitle: hit.title,
       via: hit.via ? hit.reason + ' · ' + hit.via.title : undefined,
     });
@@ -2067,12 +2068,12 @@ export default function Reader({
     }
   };
 
-  const saveIdea = (paragraphId: string, question: string, idea: string) => {
+  const saveIdea = (paragraphId: string, question: string, idea: string, selectedText?: string) => {
     if (!currentReadingDocumentId) return false;
     const saved = addReaderAnnotation({
       docId: currentReadingDocumentId, paragraphId, paragraphIndex: resolveParagraphIndex(paragraphId),
       paragraphPreview: readingTextByParagraphId.get(paragraphId),
-      kind: 'qa_excerpt', question: (import.meta.env.VITE_READER_LAB === 'true'
+      kind: 'qa_excerpt', selectedText, question: (import.meta.env.VITE_READER_LAB === 'true'
         ? '本地对照 · ' : 'AI 探索 · 待查证 · ') + question, note: idea,
     });
     if (saved) refreshAnnotations();
@@ -3967,7 +3968,7 @@ export default function Reader({
           <Exploration nearby={nearby} onConnect={(question, hit) => saveConnection(readingBlocks[0].id, question, hit)}
             key={currentReadingDocumentId} docId={currentReadingDocumentId}
             context={readingSourceContent}
-            onSave={idea => saveIdea(readingBlocks[0].id, '文章盲点', idea)} />
+            onSave={(idea,intent) => saveIdea(readingBlocks[0].id, intent, idea)} />
         )}
         {degradedNotice ? (
           <DegradedNoticeCard notice={degradedNotice} sourceUrl={webSourceUrl} isDarkMode={isDarkMode} />
@@ -4136,11 +4137,24 @@ export default function Reader({
             </div>
             {isRecallOpen && currentReadingDocumentId ? (
               <RecallPicker nearby={nearby} onConnect={(question, hit) => {
-                  const ok = saveConnection(pendingSelection.paragraphId, question, hit);
+                  const ok = saveConnection(pendingSelection.paragraphId, question, hit, pendingSelection.text);
                   if (ok) clearPendingSelection();
                   return ok;
                 }} key={pendingSelection.paragraphId + pendingSelection.text}
-                onIdea={(question, idea) => saveIdea(pendingSelection.paragraphId, question || pendingSelection.text, idea)}
+                onQuestion={question => {
+                  const saved = addReaderAnnotation({
+                    kind: 'qa_excerpt', docId: currentReadingDocumentId,
+                    paragraphId: pendingSelection.paragraphId,
+                    paragraphIndex: resolveParagraphIndex(pendingSelection.paragraphId),
+                    paragraphPreview: readingTextByParagraphId.get(pendingSelection.paragraphId),
+                    selectedText: pendingSelection.text, question, note: '待补原文',
+                  });
+                  if (!saved) return showSourceJumpNotice('问题保存失败，请检查批注数量和本机空间');
+                  refreshAnnotations();
+                  clearPendingSelection();
+                  showSourceJumpNotice('已记下问题，可在书架的联想记录中补充原文');
+                }}
+                onIdea={(question, idea) => saveIdea(pendingSelection.paragraphId, question || pendingSelection.text, idea, pendingSelection.text)}
                 documents={documents} docId={currentReadingDocumentId} text={pendingSelection.text}
                 onSave={(question, source) => {
                   const saved = addReaderAnnotation({

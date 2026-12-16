@@ -21,3 +21,14 @@ export function saveLabShare(draft: { title: string; raw_content: string }) {
     document_type: 'text', parse_status: 'ready', created_at: new Date().toISOString(),
   }, ...previous]));
 }
+
+export function mediaExamples(): DocumentItem[] {
+  const base = {device_uuid:getOrCreateDeviceUUID(), created_at:'2026-03-02T09:00:00Z', parse_status:'ready'};
+  return [
+    {...base,id:'lab-voice',title:'课堂转写示例 · 写作课', document_type:'voice_note',
+      raw_content:'【语音速记】\n【ASR转写】\n写节日时，先写一件具体的事。比如，外婆每年把第一只粽子留给谁？再谈传统文化的传承。'},
+    {...base,id:'lab-figure',title:'图文示例 · 水的旅行',document_type:'markdown',
+      raw_content:'水的旅行\n\n水从地表进入空气，又以雨雪的形式回到地面。请对照图中的箭头，解释每一步。\n\n![水循环示意图 · 蒸发、凝结和降水](/water-cycle.svg)',
+      image_assets:[{image_url:'/water-cycle.svg',caption:'水循环示意图 · 蒸发、凝结和降水',page_index:0,index:0}]},
+  ];
+}

@@ -46,7 +46,8 @@
     "validate:rag-blind-set:v2": "node --import tsx scripts/build_rag_blind_set_v1.ts --output ../backend/reports/rag_user_blind_set.v2.json --validate-only",
     "build:android:apk": "node scripts/build-android-apk.mjs debug",
     "build:android:release": "node scripts/build-android-apk.mjs release",
-    "dev:lab": "node scripts/reader-lab.mjs"
+    "dev:lab": "node scripts/reader-lab.mjs",
+    "dev:practice": "node scripts/reader-lab.mjs --practice"
   },
   "dependencies": {
     "@capacitor/android": "^8.2.0",

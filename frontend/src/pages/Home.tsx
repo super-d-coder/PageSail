@@ -2,7 +2,7 @@ import { ExperienceShelf } from '../components/ExperienceShelf';
 import { sheetMotion } from '../lib/sheetMotion';
 import { HomeCreateMenu } from '../components/HomeCreateMenu';
 import { startVoiceRippleMeter } from '../lib/voiceRippleMeter';
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction, type TouchEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction, type TouchEvent } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Search, Sparkles, X, Mic, Aperture, Sun, Moon, HardDrive, Info, Clipboard, UploadCloud, RotateCcw, Keyboard, File as FileIcon, Check, Play, Headphones, Layers, AlertCircle, Inbox, EyeOff, SlidersHorizontal, ArrowUp } from 'lucide-react';
 import { Skeleton, Spin } from 'antd';
@@ -239,6 +239,8 @@ const formatRelativeDateTime = (value: string | null | undefined): string => {
   }
   return `${Math.max(1, Math.floor(delta / 86_400_000))} 天前`;
 };
+
+const Practice = lazy(() => import('../practice/Practice'));
 
 export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNavigate: (view: AppView) => void; isAboutOpen: boolean; setIsAboutOpen: (open: boolean) => void }) {
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
@@ -2067,6 +2069,19 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
     onNavigate('reader');
   };
 
+  const [practicing, setPracticing] = useState(import.meta.env.VITE_PRACTICE === 'true');
+  if (practicing) {
+    return <Suspense fallback={<div className="tablet-home p-10">正在载入练习…</div>}>
+      <Practice onClose={() => setPracticing(false)} open={(doc, excerpt) => {
+        setCurrentReadingDocument(doc);
+        setPendingWormholeTarget({
+          docId: doc.id, paragraphIndex: 0, paragraphPreview: excerpt, triggeredAt: Date.now(),
+        });
+        onNavigate('reader');
+      }}/>
+    </Suspense>;
+  }
+
   const displayedDocuments = filteredDocuments.slice(0, visibleArticleLimit);
   const displayedArticles = displayedDocuments.map((document) => {
     const rawContentLength = document.raw_content_length ?? document.raw_content.length;
@@ -2249,6 +2264,10 @@ export default function Home({ onNavigate, isAboutOpen, setIsAboutOpen }: { onNa
       </div>
 
       {/* Article List */}
+      {import.meta.env.VITE_PRACTICE === 'true' && (
+        <button className="mb-5 rounded-xl bg-teal-800 px-5 py-3 font-semibold text-white"
+          onClick={() => setPracticing(true)}>进入练习台 · Java 并发与二分查找 →</button>
+      )}
       {import.meta.env.DEV && !isDocumentsLoading && activeCategory === '全部' && !isSearchExpanded && (
         <ExperienceShelf docs={documents} open={id => void openDocumentById(id)} />
       )}

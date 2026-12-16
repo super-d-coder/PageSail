@@ -42,7 +42,7 @@ export function ExperienceShelf({ docs, open }: { docs: DocumentItem[]; open: (i
       </svg>
       <div className="relative">
         <div className="flex items-center gap-2 text-xs font-medium tracking-widest text-[#b6e4d7]"><Network size={16}/>
-          {lab ? '本地体验书架 · 6 篇示例' : '云端体验书架'}
+          {lab ? '本地体验书架 · ' + docs.length + ' 篇资料' : '云端体验书架'}
         </div>
         <h2 className="mt-3 text-2xl font-semibold tracking-tight">收藏过的东西，什么时候会再见？</h2>
         <p className="mb-5 mt-2 text-sm leading-6 text-[#c4ded8]">

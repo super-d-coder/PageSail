@@ -1,15 +1,19 @@
+import { studyDocs } from '../src/practice/lessons.mjs';
 import { samples } from '../src/lib/experience.mjs';
 import { createServer } from 'vite';
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 
+const practice = process.argv.includes('--practice');
+const port = practice ? 5182 : 5181;
+process.env.VITE_PRACTICE = String(practice);
 const folder = new URL('../artifacts/recall/', import.meta.url);
 async function library(device_uuid) {
   const files = await readdir(folder, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
   });
-  const texts = samples.map(doc => [doc.title, doc.raw_content]);
+  const texts = (practice ? [...studyDocs, ...samples] : samples).map(doc => [doc.title, doc.raw_content]);
   for (const file of files) {
     if (file.isFile() && /\.(md|txt)$/i.test(file.name)) {
       texts.push([file.name, await readFile(new URL(encodeURIComponent(file.name), folder), 'utf8')]);
@@ -27,8 +31,8 @@ process.env.VITE_API_BASE_URL = '';
 process.env.VITE_DEVICE_UUID = '';
 const server = await createServer({
   server: {
-    host: '127.0.0.1', port: 5181, strictPort: true, cors: false,
-    headers: { 'Content-Security-Policy': "connect-src 'self' ws://127.0.0.1:5181; img-src 'self' data: blob:; media-src 'self' blob:" },
+    host: '127.0.0.1', port, strictPort: true, cors: false,
+    headers: { 'Content-Security-Policy': "connect-src 'self' ws://127.0.0.1:" + port + "; img-src 'self' data: blob:; media-src 'self' blob:" },
   },
   plugins: [{
     name: 'local-reader-lab',

@@ -3,6 +3,10 @@ import { getOrCreateDeviceSecret, getOrCreateDeviceUUID } from '../utils/device'
 const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL?.trim() ?? '';
 const API_REQUEST_TIMEOUT_MS = 12_000;
 
+export type ApiFetchInit = RequestInit & {
+  timeoutMs?: number;
+};
+
 export const buildApiUrl = (path: string): string => {
   if (!API_BASE_URL) {
     return path;
@@ -11,22 +15,23 @@ export const buildApiUrl = (path: string): string => {
   return new URL(path, API_BASE_URL).toString();
 };
 
-export const apiFetch = async <T>(path: string, init?: RequestInit): Promise<T> => {
+export const apiFetch = async <T>(path: string, init?: ApiFetchInit): Promise<T> => {
+  const { timeoutMs = API_REQUEST_TIMEOUT_MS, ...fetchInit } = init ?? {};
   const deviceUUID = getOrCreateDeviceUUID();
   const deviceSecret = getOrCreateDeviceSecret();
 
-  const headers = new Headers(init?.headers);
+  const headers = new Headers(fetchInit.headers);
   headers.set('X-Device-UUID', deviceUUID);
   headers.set('X-Device-Secret', deviceSecret);
 
-  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
-  if (!headers.has('Content-Type') && init?.body && !isFormData) {
+  const isFormData = typeof FormData !== 'undefined' && fetchInit.body instanceof FormData;
+  if (!headers.has('Content-Type') && fetchInit.body && !isFormData) {
     headers.set('Content-Type', 'application/json');
   }
 
   const timeoutController = new AbortController();
   const requestController = new AbortController();
-  const externalSignal = init?.signal;
+  const externalSignal = fetchInit.signal;
   let timedOut = false;
   const abortRequest = () => {
     if (!requestController.signal.aborted) {
@@ -46,15 +51,87 @@ export const apiFetch = async <T>(path: string, init?: RequestInit): Promise<T> 
   timeoutController.signal.addEventListener('abort', abortByTimeout, { once: true });
   const timeoutId = window.setTimeout(() => {
     timeoutController.abort();
-  }, API_REQUEST_TIMEOUT_MS);
+  }, timeoutMs);
 
-  let response: Response;
+  const makeAbortError = () =>
+    timedOut
+      ? new Error('API request timed out')
+      : new DOMException('Aborted', 'AbortError');
+
+  const raceWithAbort = async <R>(promise: Promise<R>): Promise<R> => {
+    if (requestController.signal.aborted) {
+      throw makeAbortError();
+    }
+    return await new Promise<R>((resolve, reject) => {
+      const onAbort = () => reject(makeAbortError());
+      requestController.signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          requestController.signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          requestController.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
   try {
-    response = await fetch(buildApiUrl(path), {
-      ...init,
+    const response = await fetch(buildApiUrl(path), {
+      ...fetchInit,
       headers,
       signal: requestController.signal,
     });
+
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const payload = (await raceWithAbort(response.json())) as {
+            detail?: unknown;
+            message?: unknown;
+            trace_id?: unknown;
+          };
+          const rawDetail = payload.detail;
+          if (typeof rawDetail === 'string') {
+            detail = rawDetail;
+          } else if (rawDetail && typeof rawDetail === 'object') {
+            // 后端统一错误格式 { code, trace_id, message }：优先展示 message，附 trace 便于排查。
+            const obj = rawDetail as { message?: unknown; trace_id?: unknown };
+            const message = typeof obj.message === 'string' ? obj.message : JSON.stringify(rawDetail);
+            detail = typeof obj.trace_id === 'string' ? `${message}（trace ${obj.trace_id}）` : message;
+          } else if (typeof payload.message === 'string') {
+            detail = typeof payload.trace_id === 'string'
+              ? `${payload.message}（trace ${payload.trace_id}）`
+              : payload.message;
+          } else {
+            detail = '';
+          }
+        } else {
+          detail = await raceWithAbort(response.text());
+        }
+      } catch (bodyErr) {
+        if (
+          timedOut ||
+          externalSignal?.aborted ||
+          (bodyErr instanceof DOMException && bodyErr.name === 'AbortError')
+        ) {
+          throw bodyErr;
+        }
+        detail = '';
+      }
+      const suffix = detail ? ` - ${detail}` : '';
+      throw new Error(`API request failed: ${response.status} ${response.statusText}${suffix}`);
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    return (await raceWithAbort(response.json())) as T;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       if (timedOut) {
@@ -68,33 +145,4 @@ export const apiFetch = async <T>(path: string, init?: RequestInit): Promise<T> 
     externalSignal?.removeEventListener('abort', abortByExternalSignal);
     timeoutController.signal.removeEventListener('abort', abortByTimeout);
   }
-
-  if (!response.ok) {
-    let detail = '';
-    try {
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const payload = (await response.json()) as { detail?: unknown };
-        const rawDetail = payload.detail;
-        if (typeof rawDetail === 'string') {
-          detail = rawDetail;
-        } else if (rawDetail && typeof rawDetail === 'object') {
-          // 后端统一错误格式 { code, trace_id, message }：优先展示 message，附 trace 便于排查。
-          const obj = rawDetail as { message?: unknown; trace_id?: unknown };
-          const message = typeof obj.message === 'string' ? obj.message : JSON.stringify(rawDetail);
-          detail = typeof obj.trace_id === 'string' ? `${message}（trace ${obj.trace_id}）` : message;
-        } else {
-          detail = '';
-        }
-      } else {
-        detail = await response.text();
-      }
-    } catch {
-      detail = '';
-    }
-    const suffix = detail ? ` - ${detail}` : '';
-    throw new Error(`API request failed: ${response.status} ${response.statusText}${suffix}`);
-  }
-
-  return (await response.json()) as T;
 };

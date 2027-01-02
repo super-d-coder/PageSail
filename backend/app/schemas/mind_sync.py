@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 from typing import Literal
 
+from app.schemas.podcast_orchestration import PodcastDensity, PodcastLength, PodcastMode
 from pydantic import BaseModel, Field
 
 TtsSpeechRate = Literal["slow", "normal", "fast"]
@@ -14,8 +15,15 @@ class MindSyncTriggerRequest(BaseModel):
     """Manual trigger payload for mind sync archive generation."""
 
     force_regenerate: bool = False
+    source_doc_ids: list[UUID] | None = Field(default=None, max_length=5)
     speech_rate: TtsSpeechRate = "normal"
     tts_voice: TtsVoice | None = None
+    host_a: Literal["Cherry", "Serena", "Elias", "Ethan", "Neil", "Eldric Sage"] | None = None
+    host_b: Literal["Cherry", "Serena", "Elias", "Ethan", "Neil", "Eldric Sage"] | None = None
+    mode: PodcastMode = "overview"
+    focus_topic: str = Field(default="", max_length=120)
+    target_length: PodcastLength = "medium"
+    density: PodcastDensity = "balanced"
 
 
 class MindSyncTriggerResponse(BaseModel):
@@ -29,13 +37,22 @@ class MindSyncTriggerResponse(BaseModel):
     script_text: str
     error_code: str | None = None
     error_message: str | None = None
+    transcript: list[dict] = Field(default_factory=list)
     source_doc_ids: list[str]
+    episode_id: UUID | None = None
+    capabilities: list[str] = Field(default_factory=list)
     created_at: datetime
 
 
 class MindSyncAutoTriggerRequest(BaseModel):
     """Lightweight periodic auto-trigger check payload."""
 
+    host_a: Literal["Cherry", "Serena", "Elias", "Ethan", "Neil", "Eldric Sage"] | None = None
+    host_b: Literal["Cherry", "Serena", "Elias", "Ethan", "Neil", "Eldric Sage"] | None = None
+    mode: PodcastMode = "overview"
+    focus_topic: str = Field(default="", max_length=120)
+    target_length: PodcastLength = "medium"
+    density: PodcastDensity = "balanced"
     enabled: bool = True
     period_days: int = Field(default=7, ge=1, le=90)
     min_new_docs: int = Field(default=2, ge=1, le=50)
@@ -79,9 +96,12 @@ class MindSyncLatestResponse(BaseModel):
     script_text: str
     error_code: str | None = None
     error_message: str | None = None
+    transcript: list[dict] = Field(default_factory=list)
     source_doc_ids: list[str]
     progress_sec: int
     duration_sec: int
+    episode_id: UUID | None = None
+    capabilities: list[str] = Field(default_factory=list)
     created_at: datetime
 
 

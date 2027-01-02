@@ -37,6 +37,7 @@ export type LocalEmbeddingLoadProgress = {
 };
 
 type LocalEmbeddingLoadOptions = {
+  allowRemoteDownload?: boolean;
   onProgress?: (progress: LocalEmbeddingLoadProgress) => void;
 };
 
@@ -94,7 +95,11 @@ export const assertLocalEmbeddingCacheAvailable = (): void => {
 
 const loadExtractor = (options?: LocalEmbeddingLoadOptions): Promise<FeatureExtractor> => {
   if (!extractorPromise) {
-    extractorPromise = (async () => {
+    // A partial browser cache can still trigger network requests for weights or WASM.
+    if (options?.allowRemoteDownload === false) {
+      return Promise.reject(new Error('本机语义模型尚未载入，本次仅使用词法检索。'));
+    }
+    const loading = (async () => {
       assertLocalEmbeddingCacheAvailable();
       const { env, pipeline } = await import('@huggingface/transformers');
       // 浏览器内：允许远程下载、禁用本地文件路径、用 Cache API 缓存模型（含 WASM）。
@@ -124,9 +129,10 @@ const loadExtractor = (options?: LocalEmbeddingLoadOptions): Promise<FeatureExtr
       return extractor as unknown as FeatureExtractor;
     })().catch((error: unknown) => {
       // 加载失败后清空缓存的 promise，允许下次重试。
-      extractorPromise = null;
+      if (extractorPromise === loading) extractorPromise = null;
       throw error;
     });
+    extractorPromise = loading;
   }
   return extractorPromise;
 };
@@ -162,11 +168,11 @@ export const loadLocalEmbeddingModel = async (
 };
 
 /** 对一批文本编码为 384 维向量（mean pooling + normalize），与端侧 chunk 向量同构。 */
-export const embedTexts = async (texts: string[]): Promise<number[][]> => {
+export const embedTexts = async (texts: string[], options?: LocalEmbeddingLoadOptions): Promise<number[][]> => {
   if (texts.length === 0) {
     return [];
   }
-  const extractor = await loadExtractor();
+  const extractor = await loadExtractor(options);
   const output = await extractor(texts, { pooling: 'mean', normalize: true });
   if (output.dims.length !== 2) {
     throw new Error(`Expected 2D pooled embeddings, got ${output.dims.join('x')}`);
@@ -178,13 +184,18 @@ export const embedTexts = async (texts: string[]): Promise<number[][]> => {
 /** 当前会话是否已触发过模型加载（避免重复 UI 触发）。 */
 export const isLocalEmbeddingModelLoading = (): boolean => extractorPromise !== null;
 
-/**
- * 删除 Transformers.js 写入当前 App origin 的模型/WASM Cache API 缓存。
- * 已经实例化的运行时无法从内存中强制卸载，因此同时清空 extractorPromise，
- * 下一次使用会重新加载；页面提示用户重启 App 可立即释放当前进程内存。
- */
-export const deleteLocalEmbeddingRuntimeCache = async (): Promise<boolean> => {
+export const disposeLocalEmbeddingRuntime = async (): Promise<void> => {
+  const loading = extractorPromise;
   extractorPromise = null;
+  if (!loading) return;
+  const extractor = await loading.catch(() => null);
+  if (extractor && 'dispose' in extractor && typeof extractor.dispose === 'function') {
+    await extractor.dispose();
+  }
+};
+
+export const deleteLocalEmbeddingRuntimeCache = async (): Promise<boolean> => {
+  await disposeLocalEmbeddingRuntime();
   if (typeof caches === 'undefined') {
     return false;
   }

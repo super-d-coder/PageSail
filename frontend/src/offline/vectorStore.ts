@@ -1,4 +1,4 @@
-import type { VectorChunkItem, VectorSyncDeltaResponse } from '../types/rag';
+import type { SourceOrigin, VectorChunkItem, VectorSyncDeltaResponse } from '../types/rag';
 import type { DocumentItem } from '../types/document';
 import { getOrCreateDeviceUUID } from '../utils/device';
 import { DOCUMENT_CACHE_KEY, findCachedDocumentById, readCachedDocuments } from './documentRepository';
@@ -27,6 +27,9 @@ export type LocalVectorChunk = {
   sourceUrl?: string | null;
   sectionTitle?: string | null;
   contentType?: string | null;
+  sourceOrigin?: SourceOrigin | null;
+  stableParagraphId?: string | null;
+  pageIndex?: number | null;
   parseStatus?: string | null;
   qualityStatus?: string | null;
   qualityReasonCode?: string | null;
@@ -112,12 +115,12 @@ export type LocalVectorAdmissionDecision = {
   reason: LocalVectorAdmissionReason;
 };
 
-const buildScopedStoreKey = (): string => {
-  const deviceUuid = getOrCreateDeviceUUID();
-  return `${VECTOR_STORE_KEY}:${deviceUuid}`;
+const buildScopedStoreKey = (deviceUuid?: string): string => {
+  const resolved = deviceUuid || getOrCreateDeviceUUID();
+  return `${VECTOR_STORE_KEY}:${resolved}`;
 };
 
-const buildIndexedDbStoreKey = (): string => `${buildScopedStoreKey()}:full`;
+const buildIndexedDbStoreKey = (deviceUuid?: string): string => `${buildScopedStoreKey(deviceUuid)}:full`;
 
 const readDocumentCacheRaw = (): string | null => {
   if (typeof window === 'undefined') {
@@ -244,28 +247,64 @@ const withAdmissionMetadata = (
   };
 };
 
+const withAnchorMetadata = (
+  chunk: LocalVectorChunk,
+  fields: {
+    stableParagraphId?: string | null;
+    pageIndex?: number | null;
+  },
+): LocalVectorChunk => {
+  const stableParagraphId = normalizeOptionalStatus(fields.stableParagraphId);
+  const pageIndex =
+    typeof fields.pageIndex === 'number' && Number.isFinite(fields.pageIndex) && fields.pageIndex >= 0
+      ? Math.floor(fields.pageIndex)
+      : undefined;
+  if (stableParagraphId === undefined && pageIndex === undefined) {
+    return chunk;
+  }
+  return {
+    ...chunk,
+    ...(stableParagraphId !== undefined ? { stableParagraphId } : {}),
+    ...(pageIndex !== undefined ? { pageIndex } : {}),
+  };
+};
+
+const normalizeSourceOrigin = (value: unknown): SourceOrigin | null => {
+  if (value === 'original_doc' || value === 'user_note' || value === 'ai_verified_note') {
+    return value;
+  }
+  return null;
+};
+
 const toLocalChunk = (item: VectorChunkItem, cachedDocuments?: CachedDocumentMap): LocalVectorChunk =>
-  withAdmissionMetadata(
+  withAnchorMetadata(
+    withAdmissionMetadata(
+      {
+        chunkId: item.chunk_id,
+        docId: item.doc_id,
+        content: item.content,
+        chunkIndex: item.chunk_index,
+        sourceUrl: item.source_url || null,
+        sectionTitle: item.section_title || null,
+        contentType: item.content_type || null,
+        sourceOrigin: normalizeSourceOrigin(item.source_origin),
+        docTitle: resolveChunkDocTitle(item.doc_id, cachedDocuments),
+        lastAccessedAt: null,
+        embedding: null,
+        embeddingModel: null,
+        embeddingDim: null,
+        embeddingVersion: null,
+      },
+      {
+        parseStatus: item.parse_status,
+        qualityStatus: item.quality_status,
+        qualityReasonCode: item.quality_reason_code,
+        ragStatus: item.rag_status,
+      },
+    ),
     {
-      chunkId: item.chunk_id,
-      docId: item.doc_id,
-      content: item.content,
-      chunkIndex: item.chunk_index,
-      sourceUrl: item.source_url || null,
-      sectionTitle: item.section_title || null,
-      contentType: item.content_type || null,
-      docTitle: resolveChunkDocTitle(item.doc_id, cachedDocuments),
-      lastAccessedAt: null,
-      embedding: null,
-      embeddingModel: null,
-      embeddingDim: null,
-      embeddingVersion: null,
-    },
-    {
-      parseStatus: item.parse_status,
-      qualityStatus: item.quality_status,
-      qualityReasonCode: item.quality_reason_code,
-      ragStatus: item.rag_status,
+      stableParagraphId: item.stable_paragraph_id,
+      pageIndex: item.page_index,
     },
   );
 
@@ -320,24 +359,31 @@ const normalizeChunk = (value: unknown, cachedDocuments?: CachedDocumentMap): Lo
   ) {
     return null;
   }
-  return withAdmissionMetadata(
+  return withAnchorMetadata(
+    withAdmissionMetadata(
+      {
+        chunkId: chunk.chunkId,
+        docId: chunk.docId,
+        content: chunk.content,
+        chunkIndex: chunk.chunkIndex,
+        sourceUrl: chunk.sourceUrl || null,
+        sectionTitle: chunk.sectionTitle || null,
+        contentType: chunk.contentType || null,
+        sourceOrigin: normalizeSourceOrigin(chunk.sourceOrigin),
+        docTitle: chunk.docTitle || resolveChunkDocTitle(chunk.docId, cachedDocuments),
+        lastAccessedAt: chunk.lastAccessedAt || null,
+        ...normalizeEmbeddingFields(chunk),
+      },
+      {
+        parseStatus: chunk.parseStatus,
+        qualityStatus: chunk.qualityStatus,
+        qualityReasonCode: chunk.qualityReasonCode,
+        ragStatus: chunk.ragStatus,
+      },
+    ),
     {
-      chunkId: chunk.chunkId,
-      docId: chunk.docId,
-      content: chunk.content,
-      chunkIndex: chunk.chunkIndex,
-      sourceUrl: chunk.sourceUrl || null,
-      sectionTitle: chunk.sectionTitle || null,
-      contentType: chunk.contentType || null,
-      docTitle: chunk.docTitle || resolveChunkDocTitle(chunk.docId, cachedDocuments),
-      lastAccessedAt: chunk.lastAccessedAt || null,
-      ...normalizeEmbeddingFields(chunk),
-    },
-    {
-      parseStatus: chunk.parseStatus,
-      qualityStatus: chunk.qualityStatus,
-      qualityReasonCode: chunk.qualityReasonCode,
-      ragStatus: chunk.ragStatus,
+      stableParagraphId: chunk.stableParagraphId,
+      pageIndex: chunk.pageIndex,
     },
   );
 };
@@ -345,7 +391,8 @@ const normalizeChunk = (value: unknown, cachedDocuments?: CachedDocumentMap): Lo
 const canReuseLocalEmbedding = (previous: LocalVectorChunk, next: LocalVectorChunk): boolean =>
   previous.content === next.content &&
   (previous.sectionTitle || null) === (next.sectionTitle || null) &&
-  (previous.contentType || null) === (next.contentType || null);
+  (previous.contentType || null) === (next.contentType || null) &&
+  (previous.sourceOrigin || null) === (next.sourceOrigin || null);
 
 const getReusableEmbeddingFields = (
   previous: LocalVectorChunk,
@@ -584,11 +631,22 @@ const rememberAutoEvictedDocs = (chunks: LocalVectorChunk[], keptChunks: LocalVe
   }
 };
 
+export type VectorPersistResult = {
+  ok: boolean;
+  backend: 'indexedDB' | 'localStorage' | 'failed';
+  version?: string;
+};
+
+let lastVectorPersistResult: VectorPersistResult = { ok: true, backend: 'indexedDB' };
+
 const writeIndexedDbVectorStore = (snapshot: LocalVectorStoreSnapshot): LocalVectorStoreSnapshot => {
-  const storeKey = buildScopedStoreKey();
+  const frozenDeviceUuid = snapshot.deviceUuid || getOrCreateDeviceUUID();
+  const storeKey = buildScopedStoreKey(frozenDeviceUuid);
+  const frozenIdbKey = buildIndexedDbStoreKey(frozenDeviceUuid);
   const prepared = pruneChunksToMaxCount(sortChunks(snapshot.chunks));
   const snapshotToWrite: LocalVectorStoreSnapshot = {
     ...snapshot,
+    deviceUuid: frozenDeviceUuid,
     chunks: prepared.chunks,
   };
   const storeRaw = serializeIndexedDbManifest(snapshotToWrite, 'pending');
@@ -599,13 +657,14 @@ const writeIndexedDbVectorStore = (snapshot: LocalVectorStoreSnapshot): LocalVec
   }
   vectorStorePersistencePromise = vectorStorePersistencePromise
     .catch(() => undefined)
-    .then(() => putIndexedDbJsonRecord(buildIndexedDbStoreKey(), snapshotToWrite))
+    .then(() => putIndexedDbJsonRecord(frozenIdbKey, snapshotToWrite))
     .then(() => {
       const readyRaw = serializeIndexedDbManifest(snapshotToWrite, 'ready');
       window.localStorage.setItem(storeKey, readyRaw);
       if (vectorStoreReadCache?.storeKey === storeKey) {
         vectorStoreReadCache = { ...vectorStoreReadCache, storeRaw: readyRaw };
       }
+      lastVectorPersistResult = { ok: true, backend: 'indexedDB', version: snapshotToWrite.version };
     })
     .catch(() => {
       // Keep a real localStorage snapshot rather than a manifest that points at
@@ -620,8 +679,10 @@ const writeIndexedDbVectorStore = (snapshot: LocalVectorStoreSnapshot): LocalVec
           documentRaw: readDocumentCacheRaw(),
           snapshot: fallback,
         };
+        lastVectorPersistResult = { ok: false, backend: 'localStorage', version: fallback.version };
       } catch {
         window.localStorage.removeItem(storeKey);
+        lastVectorPersistResult = { ok: false, backend: 'failed', version: snapshotToWrite.version };
       }
       window.dispatchEvent(new CustomEvent('readverse:vector-store-error'));
     });
@@ -800,8 +861,14 @@ export const hydrateLocalVectorStoreFromIndexedDb = async (): Promise<LocalVecto
   }
 
   try {
-    const payload = await getIndexedDbJsonRecord<Partial<LocalVectorStoreSnapshot>>(buildIndexedDbStoreKey());
+    const activeDeviceUuid = getOrCreateDeviceUUID();
+    const payload = await getIndexedDbJsonRecord<Partial<LocalVectorStoreSnapshot>>(
+      buildIndexedDbStoreKey(activeDeviceUuid),
+    );
     if (!payload) {
+      return null;
+    }
+    if (payload.deviceUuid && payload.deviceUuid !== activeDeviceUuid) {
       return null;
     }
     const snapshot = normalizeSnapshotPayload(payload, buildCachedDocumentMap());
@@ -809,7 +876,7 @@ export const hydrateLocalVectorStoreFromIndexedDb = async (): Promise<LocalVecto
       return null;
     }
 
-    const storeKey = buildScopedStoreKey();
+    const storeKey = buildScopedStoreKey(activeDeviceUuid);
     const storeRaw = serializeIndexedDbManifest(snapshot);
     try {
       window.localStorage.setItem(storeKey, storeRaw);
@@ -838,7 +905,10 @@ export const ensureLocalVectorStoreHydrated = (): Promise<LocalVectorStoreSnapsh
   return vectorStoreHydrationPromise;
 };
 
-export const ensureLocalVectorStorePersisted = (): Promise<void> => vectorStorePersistencePromise;
+export const ensureLocalVectorStorePersisted = async (): Promise<VectorPersistResult> => {
+  await vectorStorePersistencePromise;
+  return lastVectorPersistResult;
+};
 
 export const getLocalVectorChunkCount = (): number => {
   const snapshot = readLocalVectorStore();

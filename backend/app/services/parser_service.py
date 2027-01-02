@@ -4,16 +4,23 @@ from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
-import json
 import logging
 import re
+import time
 from urllib.parse import quote
 
 import httpx
 from openai import APITimeoutError, OpenAI
 
+from app.core.byok import ByokLlmConfig
 from app.core.config import settings
+from app.core.http_timeouts import read_limited_bytes, remaining_timeout, upstream_timeout
+from app.services.academic_source_service import fetch_academic_source_markdown
+from app.services.byok_llm_client import complete_text
 from app.core.security import fetch_public_text, parse_allowed_hosts
+from app.services.prompt_safety import (
+    UNTRUSTED_DATA_BOUNDARY_RULE_ZH, normalize_untrusted_text, redact_llm_output, wrap_untrusted_json_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,19 +157,26 @@ def _html_to_markdown(html: str, fallback_title: str = "") -> str:
     return "\n\n".join(deduped)
 
 
-def _fetch_direct_markdown(url: str) -> str:
+def _fetch_direct_markdown(url: str, *, deadline: float | None = None) -> str:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
         )
     }
+    timeout = (
+        remaining_timeout(deadline, 60.0)
+        if deadline is not None
+        else upstream_timeout(60.0)
+    )
+    if timeout is None:
+        raise TimeoutError("Direct HTML fetch deadline exhausted")
     response_text = fetch_public_text(
         url,
         headers=headers,
         max_bytes=settings.link_import_max_response_bytes,
         allowed_hosts=parse_allowed_hosts(settings.outbound_http_allowed_hosts),
-        timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+        timeout=timeout,
     )
     markdown = _html_to_markdown(response_text)
     if len(re.sub(r"\s+", "", markdown)) < 200:
@@ -171,35 +185,62 @@ def _fetch_direct_markdown(url: str) -> str:
 
 
 def fetch_clean_markdown(url: str) -> str:
-    """Fetch cleaned markdown from Jina Reader."""
-    jina_url = f"https://r.jina.ai/http://{quote(url, safe=':/?&=%#.-_~')}"
+    return fetch_clean_markdown_with_source(url)[0]
+
+
+def fetch_clean_markdown_with_source(url: str) -> tuple[str, str]:
+    deadline = time.monotonic() + 60.0
+    native = fetch_academic_source_markdown(url)
+    if native is not None:
+        return native
+    clean_target = quote(url, safe=":/?&=%#.-_~")
+    jina_url = f"https://r.jina.ai/{clean_target}" if re.match(r"^https?://", url, re.I) else f"https://r.jina.ai/http://{clean_target}"
     headers: dict[str, str] = {}
 
     if settings.jina_api_key:
         headers["Authorization"] = f"Bearer {settings.jina_api_key}"
 
     try:
-        response = httpx.get(
-            jina_url,
-            headers=headers,
-            timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
-        )
-        response.raise_for_status()
-        return response.text
+        timeout = remaining_timeout(deadline, 60.0)
+        if timeout is None:
+            raise TimeoutError("Jina Reader deadline exhausted")
+        with httpx.Client(
+            timeout=timeout, follow_redirects=False,
+            trust_env=settings.ai_trust_env_proxy,
+        ) as client:
+            with client.stream("GET", jina_url, headers=headers) as response:
+                response.raise_for_status()
+                raw = read_limited_bytes(
+                    response,
+                    max_bytes=min(settings.link_import_max_response_bytes, 2 * 1024 * 1024),
+                    label="Jina Reader response",
+                )
+                return raw.decode(response.encoding or "utf-8", errors="replace"), "web"
     except Exception as exc:
         logger.warning("Jina Reader failed, falling back to direct HTML fetch: url=%s error=%s", url, exc)
-        return _fetch_direct_markdown(url)
+        return _fetch_direct_markdown(url, deadline=deadline), "web"
 
 
-def summarize_with_qwen(markdown_text: str) -> str:
+def summarize_with_qwen(markdown_text: str, *, byok_config: ByokLlmConfig | None = None) -> str:
     """Generate <=50-char summary with the configured OpenAI-compatible LLM."""
+    if byok_config is not None:
+        messages = _build_summary_messages(clean_markdown_for_summary(markdown_text), max_chars=4500)
+        content = complete_text(byok_config, system_prompt=messages[0]["content"], user_prompt=messages[1]["content"])
+        return redact_llm_output(content, byok_config.api_key)
     if not settings.qwen_api_key:
         raise ValueError("QWEN_API_KEY is required for Qwen summary")
 
     cleaned_text = clean_markdown_for_summary(markdown_text)
+    deadline = time.monotonic() + 60.0
+
+    def request_timeout(default: float) -> httpx.Timeout:
+        timeout = remaining_timeout(deadline, default)
+        if timeout is None:
+            raise TimeoutError("Qwen summary deadline exhausted")
+        return timeout
 
     http_client = httpx.Client(
-        timeout=60.0,
+        timeout=upstream_timeout(60.0),
         trust_env=settings.ai_trust_env_proxy,
     )
 
@@ -216,7 +257,7 @@ def summarize_with_qwen(markdown_text: str) -> str:
                 model=settings.qwen_text_model,
                 temperature=0.2,
                 max_tokens=120,
-                timeout=45.0,
+                timeout=request_timeout(45.0),
                 extra_body={"enable_thinking": settings.qwen_summary_enable_thinking},
                 messages=_build_summary_messages(cleaned_text, max_chars=4500),
             )
@@ -230,13 +271,13 @@ def summarize_with_qwen(markdown_text: str) -> str:
                 model=settings.qwen_text_fallback_model,
                 temperature=0.2,
                 max_tokens=120,
-                timeout=30.0,
+                timeout=request_timeout(30.0),
                 extra_body={"enable_thinking": settings.qwen_summary_enable_thinking},
                 messages=_build_summary_messages(cleaned_text, max_chars=2200),
             )
 
         content = completion.choices[0].message.content or ""
-        return content.strip()
+        return redact_llm_output(content.strip())
     finally:
         http_client.close()
 
@@ -278,15 +319,13 @@ def clean_markdown_for_summary(markdown_text: str) -> str:
 
 
 def _build_summary_messages(cleaned_text: str, *, max_chars: int) -> list[dict[str, str]]:
-    source_payload = json.dumps(
-        {"source_text": cleaned_text[:max_chars]},
-        ensure_ascii=False,
-        separators=(",", ":"),
+    source_payload = wrap_untrusted_json_payload(
+        {"source_text": normalize_untrusted_text(cleaned_text, max_length=max_chars)},
     )
     return [
         {
             "role": "system",
-            "content": SUMMARY_SYSTEM_PROMPT,
+            "content": UNTRUSTED_DATA_BOUNDARY_RULE_ZH + SUMMARY_SYSTEM_PROMPT,
         },
         {
             "role": "user",

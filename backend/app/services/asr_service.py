@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import base64
-import json
 import re
+import time
 from pathlib import Path
 
 import httpx
 from openai import APITimeoutError, OpenAI
 
 from app.core.config import settings
+from app.core.http_timeouts import remaining_timeout, upstream_timeout
+from app.services.prompt_safety import (
+    UNTRUSTED_DATA_BOUNDARY_RULE_ZH, normalize_untrusted_text, redact_llm_output, wrap_untrusted_json_payload,
+)
 
 VOICE_SUMMARY_SYSTEM_PROMPT = (
     "你是 ReadVerse 的语音速记整理助手。"
@@ -28,7 +32,7 @@ def _build_qwen_client(*, timeout: float = 90.0) -> tuple[OpenAI, httpx.Client]:
     if not settings.qwen_api_key:
         raise ValueError("QWEN_API_KEY is required for voice note ASR")
 
-    http_client = httpx.Client(timeout=timeout, trust_env=settings.ai_trust_env_proxy)
+    http_client = httpx.Client(timeout=upstream_timeout(timeout), trust_env=settings.ai_trust_env_proxy)
     client = OpenAI(
         api_key=settings.qwen_api_key,
         base_url=settings.qwen_compatible_base_url,
@@ -44,6 +48,7 @@ def transcribe_voice_note(*, audio_path: str | Path) -> str:
         raise FileNotFoundError(f"Voice note file not found: {path}")
 
     client, http_client = _build_qwen_client(timeout=120.0)
+    deadline = time.monotonic() + 120.0
     try:
         audio_bytes = path.read_bytes()
         if not audio_bytes:
@@ -63,6 +68,12 @@ def transcribe_voice_note(*, audio_path: str | Path) -> str:
             mime_type = "audio/aac"
 
         data_uri = f"data:{mime_type};base64,{base64.b64encode(audio_bytes).decode()}"
+
+        def request_timeout(default: float) -> httpx.Timeout:
+            timeout = remaining_timeout(deadline, default)
+            if timeout is None:
+                raise TimeoutError("Qwen ASR retry deadline exhausted")
+            return timeout
 
         try:
             completion = client.chat.completions.create(
@@ -86,7 +97,7 @@ def transcribe_voice_note(*, audio_path: str | Path) -> str:
                         "enable_itn": False,
                     }
                 },
-                timeout=90.0,
+                timeout=request_timeout(90.0),
             )
         except APITimeoutError:
             try:
@@ -111,7 +122,7 @@ def transcribe_voice_note(*, audio_path: str | Path) -> str:
                             "enable_itn": False,
                         }
                     },
-                    timeout=60.0,
+                    timeout=request_timeout(60.0),
                 )
             except APITimeoutError as exc:
                 raise RuntimeError("Qwen ASR request timed out") from exc
@@ -131,13 +142,20 @@ def summarize_voice_note_transcript(transcript_text: str) -> str:
         raise ValueError("transcript_text cannot be empty")
 
     client, http_client = _build_qwen_client(timeout=45.0)
+    deadline = time.monotonic() + 45.0
     try:
+        def request_timeout(default: float) -> httpx.Timeout:
+            timeout = remaining_timeout(deadline, default)
+            if timeout is None:
+                raise TimeoutError("Qwen summary retry deadline exhausted")
+            return timeout
+
         try:
             completion = client.chat.completions.create(
                 model=settings.qwen_text_model,
                 temperature=0.2,
                 max_tokens=220,
-                timeout=30.0,
+                timeout=request_timeout(30.0),
                 messages=_build_voice_summary_messages(
                     normalized,
                     max_chars=5000,
@@ -149,7 +167,7 @@ def summarize_voice_note_transcript(transcript_text: str) -> str:
                 model=settings.qwen_text_model,
                 temperature=0.2,
                 max_tokens=160,
-                timeout=18.0,
+                timeout=request_timeout(18.0),
                 messages=_build_voice_summary_messages(
                     normalized,
                     max_chars=2600,
@@ -161,7 +179,7 @@ def summarize_voice_note_transcript(transcript_text: str) -> str:
         result = _compact_text(content)
         if not result:
             raise RuntimeError("Qwen summary returned empty content")
-        return result
+        return redact_llm_output(result)
     finally:
         http_client.close()
 
@@ -172,15 +190,13 @@ def _build_voice_summary_messages(
     max_chars: int,
     sentence_instruction: str,
 ) -> list[dict[str, str]]:
-    source_payload = json.dumps(
-        {"source_text": normalized_text[:max_chars]},
-        ensure_ascii=False,
-        separators=(",", ":"),
+    source_payload = wrap_untrusted_json_payload(
+        {"source_text": normalize_untrusted_text(normalized_text, max_length=max_chars)},
     )
     return [
         {
             "role": "system",
-            "content": f"{VOICE_SUMMARY_SYSTEM_PROMPT}{sentence_instruction}",
+            "content": f"{UNTRUSTED_DATA_BOUNDARY_RULE_ZH}{VOICE_SUMMARY_SYSTEM_PROMPT}{sentence_instruction}",
         },
         {
             "role": "user",

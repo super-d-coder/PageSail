@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 import httpx
 
 from app.core.config import settings
+from app.core.http_timeouts import read_limited_bytes, upstream_timeout
 
 
 @dataclass(frozen=True)
@@ -20,7 +22,7 @@ def _extract_rerank_results(payload: dict) -> list[RerankItem]:
     if raw_results is None and isinstance(payload.get("output"), dict):
         raw_results = payload["output"].get("results")
     if not isinstance(raw_results, list):
-        raise RuntimeError(f"Unsupported rerank response format: {payload}")
+        raise RuntimeError("Unsupported rerank response format")
 
     results: list[RerankItem] = []
     for item in raw_results:
@@ -51,11 +53,14 @@ def rerank_texts(query: str, documents: list[str], top_n: int) -> list[RerankIte
         "Authorization": f"Bearer {settings.qwen_api_key}",
         "Content-Type": "application/json",
     }
-    with httpx.Client(timeout=20.0, trust_env=settings.ai_trust_env_proxy) as client:
-        response = client.post(settings.qwen_rerank_url, headers=headers, json=payload)
-        response.raise_for_status()
-        data = response.json()
+    with httpx.Client(timeout=upstream_timeout(20.0), trust_env=settings.ai_trust_env_proxy) as client:
+        with client.stream("POST", settings.qwen_rerank_url, headers=headers, json=payload) as response:
+            response.raise_for_status()
+            raw = read_limited_bytes(
+                response, max_bytes=2 * 1024 * 1024, label="Qwen rerank response"
+            )
+            data = json.loads(raw)
 
     if isinstance(data, dict) and data.get("code"):
-        raise RuntimeError(f"Qwen rerank API error: {data}")
+        raise RuntimeError(f"Qwen rerank API error: code={str(data.get('code'))[:64]}")
     return _extract_rerank_results(data)

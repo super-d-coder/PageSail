@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 import json
 import logging
 import re
+import threading
 import time
 import uuid
+from weakref import WeakValueDictionary
 
 import httpx
 from chromadb.errors import InvalidArgumentError
@@ -15,16 +19,42 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from openai import OpenAI
 
 from app.core.config import settings
+from app.core.http_timeouts import remaining_timeout, upstream_timeout
+from app.services.paragraph_anchors import (
+    base36 as _base36,
+    build_stable_paragraph_ids as _build_stable_paragraph_ids,
+    normalize_paragraph_anchor_text as _normalize_paragraph_anchor_text,
+    split_markdown_block_segments,
+    stable_paragraph_hash as _stable_paragraph_hash,
+    strip_markdown_for_paragraph_anchor as _strip_markdown_for_paragraph_anchor,
+)
 from app.utils.chroma_client import get_or_create_collection
 
 
 MAX_SENTENCE_CHARS = 500
+MAX_SECTION_CONTEXT_CHARS = 120
+MIN_BODY_CHUNK_CHARS = 120
+MAX_CHUNKS_PER_DOCUMENT = 600
 MAX_IMAGE_REF_PREVIEW = 3
 CHUNK_TARGET_CHARS = 420
 CHUNK_OVERLAP_CHARS = 80
+CHILD_CHUNK_TARGET_CHARS = 240
+CHILD_CHUNK_OVERLAP_CHARS = 48
 QWEN_EMBEDDING_BATCH_SIZE = 10
 
 logger = logging.getLogger(__name__)
+
+_vectorization_locks = WeakValueDictionary()
+_vectorization_locks_guard = threading.Lock()
+
+
+def _get_vectorization_lock(device_uuid: str, doc_id: str) -> threading.Lock:
+    key = (device_uuid, doc_id)
+    with _vectorization_locks_guard:
+        lock = _vectorization_locks.get(key)
+        if lock is None:
+            lock = _vectorization_locks[key] = threading.Lock()
+        return lock
 
 
 @dataclass(frozen=True)
@@ -33,6 +63,10 @@ class MarkdownChunk:
     section_title: str
     content_type: str
     section_depth: int
+    chunk_strategy: str = "academic_parent_child"
+    parent_chunk_id: str = ""
+    stable_paragraph_id: str = ""
+    page_index: int | None = None
 
 
 def _trim_heading_marker(line: str) -> tuple[int, str] | None:
@@ -42,113 +76,251 @@ def _trim_heading_marker(line: str) -> tuple[int, str] | None:
     return len(match.group(1)), match.group(2).strip()
 
 
-def _detect_block_type(lines: list[str]) -> str:
-    stripped = [line.strip() for line in lines if line.strip()]
-    if not stripped:
-        return "paragraph"
-    if stripped[0].startswith("```"):
-        return "code"
-    if all(line.startswith(">") for line in stripped):
+# Paragraph normalization, splitting, and stable rvp-* IDs are centralized in
+# app.services.paragraph_anchors to match frontend/src/lib/readerAnchor.ts.
+# Private aliases remain imported above for backward compatibility.
+
+
+@dataclass(frozen=True)
+class _Block:
+    text: str
+    section: str
+    kind: str
+    depth: int
+    segment_index: int
+
+
+def _line_kind(line: str) -> str:
+    if line.startswith(">"):
         return "blockquote"
-    if all(re.match(r"^(\-|\*|\+|\d+[.)])\s+", line) for line in stripped):
+    if re.match(r"^(?:[-*+]|\d+[.)])\s+", line):
         return "list"
-    if len(stripped) >= 2 and all(line.startswith("|") and line.endswith("|") for line in stripped[:2]):
-        return "table"
     return "paragraph"
 
 
-def _section_title(heading_stack: list[tuple[int, str]]) -> str:
-    return " > ".join(title for _level, title in heading_stack)
+def _starts_table(lines: list[str], i: int) -> bool:
+    if "|" not in lines[i] or i + 1 >= len(lines):
+        return False
+    divider = lines[i + 1].strip()
+    return "|" in divider and all(
+        re.fullmatch(r":?-+:?", cell.strip()) for cell in divider.strip("|").split("|")
+    )
+
+
+def _parse_blocks(markdown: str, title: str | None = None) -> tuple[list[_Block], bool]:
+    headings: list[tuple[int, str]] = []
+    blocks = []
+    heading_count = 0
+    leading_h1 = None
+    for segment_index, segment in enumerate(split_markdown_block_segments(markdown)):
+        lines = segment.splitlines()
+        i = 0
+        while i < len(lines):
+            start = i
+            line = lines[i].strip()
+            i += 1
+            if not line:
+                continue
+            heading = _trim_heading_marker(line)
+            if heading:
+                # Ignore a synthetic title for strategy only, keeping its breadcrumb.
+                if not blocks and not headings and heading[0] == 1:
+                    leading_h1 = heading[1]
+                heading_count += 1
+                while headings and headings[-1][0] >= heading[0]:
+                    headings.pop()
+                headings.append(heading)
+                continue
+
+            if line.startswith("```"):
+                kind = "code"
+                while i < len(lines):
+                    i += 1
+                    if lines[i - 1].strip().startswith("```"):
+                        break
+            elif line.startswith("$$"):
+                kind = "formula"
+                if not line[2:].endswith("$$"):
+                    while i < len(lines):
+                        i += 1
+                        if lines[i - 1].strip().startswith("$$"):
+                            break
+            elif _starts_table(lines, start):
+                kind = "table"
+                while i < len(lines) and "|" in lines[i]:
+                    i += 1
+            else:
+                kind = _line_kind(line)
+                while i < len(lines):
+                    following = lines[i].strip()
+                    if (
+                        not following or following.startswith(("```", "$$"))
+                        or _trim_heading_marker(following) or _starts_table(lines, i)
+                        or _line_kind(following) != kind
+                    ):
+                        break
+                    i += 1
+            section = " > ".join(title for _, title in headings)
+            blocks.append(_Block("\n".join(lines[start:i]).strip(), section, kind, len(headings), segment_index))
+    if leading_h1 and (heading_count == 1 or leading_h1 == (title or "").strip()):
+        heading_count -= 1
+    return blocks, heading_count > 0
+
+
+def _is_glossary_entry(text: str) -> bool:
+    sides = re.split("[=＝]", text)
+    return len(sides) == 2 and all(
+        re.fullmatch(r"[^\W\d_][\w \t]*", side.strip()) for side in sides
+    )
+
+
+def _detect_chunk_strategy(blocks: list[_Block], has_headings: bool) -> str:
+    total = sum(len(block.text) for block in blocks)
+    if total <= 320 and blocks and all(block.kind == "paragraph" for block in blocks):
+        if all(_is_glossary_entry(block.text) for block in blocks):
+            return "atomic_note"
+        if len(blocks) == 1 and not re.search(
+            r"[=＝]|\\[a-zA-Z]+|\$.*\$|^\d+\s*[+*/^−-]\s*\d+", blocks[0].text
+        ):
+            return "atomic_note"
+    if total > 320 and not has_headings and not any(
+        block.kind in {"code", "table", "formula"} for block in blocks
+    ):
+        return "sliding_window"
+    return "academic_parent_child"
 
 
 def _with_section_context(text: str, section_title: str) -> str:
-    if not section_title:
-        return text.strip()
-    return f"{section_title}\n{text.strip()}"
+    return f"{section_title}\n{text}" if section_title else text
 
 
-def build_markdown_chunks(markdown_text: str) -> list[MarkdownChunk]:
-    """Build section-aware chunks for retrieval while keeping compact chunk sizes."""
-    line_blocks: list[tuple[list[str], str, int]] = []
-    heading_stack: list[tuple[int, str]] = []
-    current_lines: list[str] = []
-    in_code = False
+def _pack_lines(body: str, limit: int) -> list[str]:
+    # Only hard-wrap a line when even an otherwise empty chunk cannot hold it.
+    pieces = []
+    batch = ""
+    for line in body.split("\n"):
+        if batch and len(batch) + 1 + len(line) > limit:
+            pieces.append(batch)
+            batch = ""
+        while len(line) > limit:
+            pieces.append(line[:limit])
+            line = line[limit:]
+        batch = f"{batch}\n{line}" if batch else line
+    if batch:
+        pieces.append(batch)
+    return pieces
 
-    def flush_current() -> None:
-        nonlocal current_lines
-        block_lines = [line.rstrip() for line in current_lines if line.strip()]
-        if block_lines:
-            line_blocks.append((block_lines, _section_title(heading_stack), len(heading_stack)))
-        current_lines = []
 
-    for raw_line in markdown_text.splitlines():
-        line = raw_line.rstrip()
-        if line.strip().startswith("```"):
-            current_lines.append(line)
-            in_code = not in_code
-            if not in_code:
-                flush_current()
-            continue
+def _structured_pieces(block: _Block, section: str) -> list[str]:
+    target = CHUNK_TARGET_CHARS if block.kind == "table" else MAX_SENTENCE_CHARS
+    contextual = _with_section_context(block.text, section)
+    if len(contextual) <= target:
+        return [contextual]
 
-        heading = _trim_heading_marker(line) if not in_code else None
-        if heading:
-            flush_current()
-            level, title = heading
-            heading_stack = [item for item in heading_stack if item[0] < level]
-            heading_stack.append((level, title))
-            continue
+    if block.kind == "table":
+        lines = block.text.split("\n")
+        prefix, suffix = "\n".join(lines[:2]) + "\n", ""
+        body = "\n".join(lines[2:])
+    elif block.kind == "code":
+        opening, _, body = block.text.partition("\n")
+        prefix, suffix = opening + "\n", "\n```"
+        body = body.removesuffix("\n```")
+    else:
+        prefix, suffix = "$$\n", "\n$$"
+        body = block.text[2:].removesuffix("$$").strip()
 
-        if not line.strip() and not in_code:
-            flush_current()
-            continue
+    # Reserve framing and at least one body character, even for pathological headings.
+    framing = len(prefix) + len(suffix)
+    if not body or framing >= MAX_SENTENCE_CHARS:
+        # A header larger than an embedding cannot be repeated verbatim.
+        prefix = suffix = ""
+        body = block.text
+        framing = 0
+    section = section[:max(0, MAX_SENTENCE_CHARS - framing - 2)]
+    overhead = len(_with_section_context(prefix + suffix, section))
+    limit = MAX_SENTENCE_CHARS - overhead
+    if block.kind == "table":
+        longest = max(map(len, body.split("\n")))
+        limit = min(limit, max(target - overhead, longest))
+    return [_with_section_context(prefix + part + suffix, section) for part in _pack_lines(body, limit)]
 
-        current_lines.append(line)
 
-    flush_current()
+def _block_pieces(block: _Block, strategy: str) -> list[str]:
+    # Keep the complete title in metadata while bounding embedded context so body budget never collapses.
+    section = block.section[:MAX_SECTION_CONTEXT_CHARS]
+    if block.kind in {"formula", "code", "table"}:
+        return _structured_pieces(block, section)
+    if strategy == "atomic_note":
+        return [_with_section_context(block.text, section[:max(0, MAX_SENTENCE_CHARS - len(block.text) - 1)])]
 
+    available_body = MAX_SENTENCE_CHARS - len(_with_section_context("", section))
+    size = min(CHILD_CHUNK_TARGET_CHARS, max(MIN_BODY_CHUNK_CHARS, available_body))
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_TARGET_CHARS,
-        chunk_overlap=CHUNK_OVERLAP_CHARS,
-        separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
+        chunk_size=size,
+        chunk_overlap=min(CHILD_CHUNK_OVERLAP_CHARS, size // 2),
+        separators=["\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? ", "; ", "，", ", ", " ", ""],
+        keep_separator="end",
     )
-    chunks: list[MarkdownChunk] = []
-    for lines, section, depth in line_blocks:
-        block_text = "\n".join(lines).strip()
-        if not block_text:
-            continue
-        content_type = _detect_block_type(lines)
-        contextual_text = _with_section_context(block_text, section)
-        pieces = [piece.strip() for piece in splitter.split_text(contextual_text) if piece.strip()]
-        for piece in _enforce_max_sentence_chars(pieces, limit=MAX_SENTENCE_CHARS):
-            chunks.append(
-                MarkdownChunk(
-                    text=piece,
-                    section_title=section,
-                    content_type=content_type,
-                    section_depth=depth,
-                )
-            )
+    return [_with_section_context(piece, section) for piece in splitter.split_text(block.text) if piece.strip()]
+
+
+def _match_text(text: str) -> str:
+    return re.sub(r"\s+", "", _strip_markdown_for_paragraph_anchor(text)).casefold()
+
+
+def _page_candidates(anchors: Sequence[Any] | None) -> list[tuple[str, int]]:
+    candidates = []
+    for anchor in anchors or ():
+        if isinstance(anchor, dict):
+            page, text = anchor.get("page_index"), anchor.get("text_excerpt")
+        else:
+            page, text = getattr(anchor, "page_index", None), getattr(anchor, "text_excerpt", None)
+        if type(page) is int and page >= 0 and isinstance(text, str):
+            normalized = _match_text(text)
+            if len(normalized) >= 8:
+                candidates.append((normalized, page))
+    return candidates
+
+
+def _match_page(text: str, candidates: list[tuple[str, int]]) -> int | None:
+    if not candidates:
+        return None
+    normalized = _match_text(text)
+    if len(normalized) < 8:
+        return None
+    pages = {page for excerpt, page in candidates if excerpt in normalized or normalized in excerpt
+             or (len(normalized) >= 24 and excerpt.startswith(normalized[:24]))}
+    return pages.pop() if len(pages) == 1 else None
+
+
+def build_markdown_chunks(
+    markdown_text: str, title: str | None = None, block_anchors: Sequence[Any] | None = None,
+) -> list[MarkdownChunk]:
+    blocks, has_headings = _parse_blocks(markdown_text, title)
+    strategy = _detect_chunk_strategy(blocks, has_headings)
+    # Adjacent structures may require different embedding chunks but share a reader segment.
+    segments: dict[int, list[str]] = {}
+    for block in blocks:
+        segments.setdefault(block.segment_index, []).append(block.text)
+    ids = _build_stable_paragraph_ids(["\n".join(parts) for parts in segments.values()])
+    anchors = dict(zip(segments, ids))
+    candidates = _page_candidates(block_anchors)
+    chunks = []
+    for index, block in enumerate(blocks):
+        anchor = anchors[block.segment_index]
+        page = _match_page(block.text, candidates)
+        for piece in _block_pieces(block, strategy):
+            chunks.append(MarkdownChunk(
+                text=piece,
+                section_title=block.section,
+                content_type=block.kind,
+                section_depth=block.depth,
+                chunk_strategy=strategy,
+                parent_chunk_id=f"parent_{index}_{anchor}",
+                stable_paragraph_id=anchor,
+                page_index=page,
+            ))
     return chunks
-
-
-def _enforce_max_sentence_chars(chunks: list[str], limit: int = MAX_SENTENCE_CHARS) -> list[str]:
-    """Keep embedding requests in a conservative per-chunk size."""
-    normalized: list[str] = []
-    for chunk in chunks:
-        text = chunk.strip()
-        if not text:
-            continue
-        if len(text) <= limit:
-            normalized.append(text)
-            continue
-
-        start = 0
-        while start < len(text):
-            piece = text[start : start + limit].strip()
-            if piece:
-                normalized.append(piece)
-            start += limit
-    return normalized
 
 
 def build_image_reference_metadata(image_assets: list[dict] | None) -> dict[str, int | str]:
@@ -208,7 +380,7 @@ def _qwen_embedding_retry_delay(attempt_index: int) -> float:
 
 def _create_qwen_embedding_client() -> tuple[OpenAI, httpx.Client]:
     http_client = httpx.Client(
-        timeout=_qwen_embedding_timeout_sec(),
+        timeout=upstream_timeout(_qwen_embedding_timeout_sec()),
         trust_env=settings.ai_trust_env_proxy,
     )
     client = OpenAI(
@@ -235,9 +407,13 @@ def _embed_qwen_batch_with_retry(
         kwargs["dimensions"] = settings.qwen_embedding_dimension
 
     max_attempts = _qwen_embedding_max_attempts()
+    deadline = time.monotonic() + min(_qwen_embedding_timeout_sec() * 2.0, 180.0)
     for attempt_index in range(max_attempts):
+        timeout = remaining_timeout(deadline, _qwen_embedding_timeout_sec())
+        if timeout is None:
+            raise TimeoutError("Qwen embedding retry deadline exhausted")
         try:
-            response = client.embeddings.create(**kwargs)
+            response = client.embeddings.create(**kwargs, timeout=timeout)
             embeddings = [list(item.embedding) for item in response.data]
             if len(embeddings) != len(batch):
                 raise RuntimeError(
@@ -248,6 +424,10 @@ def _embed_qwen_batch_with_retry(
             if attempt_index >= max_attempts - 1 or not _is_retryable_embedding_error(exc):
                 raise
             delay = _qwen_embedding_retry_delay(attempt_index)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Qwen embedding retry deadline exhausted") from exc
+            delay = min(delay, remaining)
             logger.warning(
                 "Qwen embedding batch retry: start=%s size=%s total=%s attempt=%s/%s delay=%.1fs error=%s",
                 batch_start,
@@ -329,6 +509,7 @@ def _find_reusable_chunk_ids(
     *,
     expected_ids: list[str],
     expected_chunks: list[str],
+    expected_metadata: list[dict],
     device_uuid: str,
     doc_id: str,
 ) -> dict[int, str]:
@@ -355,11 +536,52 @@ def _find_reusable_chunk_ids(
             continue
         if str(metadata.get("doc_id") or "") != doc_id:
             continue
+        # Chroma merges metadata on update. Re-stage to actually drop a stale page.
+        if "page_index" in metadata and "page_index" not in expected_metadata[expected_index]:
+            continue
         document = str(documents[row_index] if row_index < len(documents) else "")
         if document == expected_chunks[expected_index] and metadata.get("rag_status", "ready") == "ready":
             reusable[expected_index] = chunk_id
 
     return reusable
+
+
+def _claim_active_vector_generation(client, device_uuid: str, doc_id: str, generation: str) -> str:
+    """Persist and verify active_vector_generation (Migration 022) to fence multi-writer cleanup."""
+    if client is None:
+        return "unmanaged"
+    try:
+        updated = (
+            client.table("documents")
+            .update({"active_vector_generation": generation})
+            .eq("id", doc_id)
+            .eq("device_uuid", device_uuid)
+            .neq("parse_status", "deleting")
+            .execute()
+        )
+        if not (updated.data or []):
+            return "deleting_or_missing"
+        current = (
+            client.table("documents")
+            .select("active_vector_generation, parse_status")
+            .eq("id", doc_id)
+            .eq("device_uuid", device_uuid)
+            .limit(1)
+            .execute()
+        )
+        row = (current.data or [{}])[0]
+        if row.get("parse_status") == "deleting":
+            return "deleting_or_missing"
+        winner = row.get("active_vector_generation")
+        if winner and winner != generation:
+            return "superseded"
+        return "active"
+    except Exception as exc:
+        err_lower = str(exc).lower()
+        if "active_vector_generation" in err_lower or "pgrst204" in err_lower or "42703" in err_lower:
+            logger.warning("active_vector_generation column missing; run migration 022 for multi-writer fencing")
+            return "unmanaged"
+        raise
 
 
 def chunk_and_store(
@@ -368,11 +590,20 @@ def chunk_and_store(
     doc_id: str | None = None,
     source_url: str = "",
     image_assets: list[dict] | None = None,
+    title: str | None = None,
+    block_anchors: Sequence[Any] | None = None,
+    client: Any | None = None,
 ) -> dict[str, int | str]:
     """Split markdown, embed chunks, and store vectors in ChromaDB."""
     normalized_doc_id = doc_id or str(uuid.uuid4())
 
-    markdown_chunks = build_markdown_chunks(markdown_text)
+    markdown_chunks = build_markdown_chunks(markdown_text, title=title, block_anchors=block_anchors)
+    if len(markdown_chunks) > MAX_CHUNKS_PER_DOCUMENT:
+        logger.warning(
+            "Truncating document chunks to ceiling: doc_id=%s original=%s max=%s",
+            normalized_doc_id, len(markdown_chunks), MAX_CHUNKS_PER_DOCUMENT,
+        )
+        markdown_chunks = markdown_chunks[:MAX_CHUNKS_PER_DOCUMENT]
     chunks = [chunk.text for chunk in markdown_chunks]
 
     if not chunks:
@@ -380,22 +611,28 @@ def chunk_and_store(
 
     legacy_ids = [f"{normalized_doc_id}_chunk_{idx}" for idx in range(len(chunks))]
     image_metadata = build_image_reference_metadata(image_assets)
+    generation = uuid.uuid4().hex
     ready_metadatas = [
         {
             "device_uuid": device_uuid,
             "doc_id": normalized_doc_id,
+            "vector_generation": generation,
             "chunk_index": idx,
-            "section_title": markdown_chunks[idx].section_title,
-            "section_depth": markdown_chunks[idx].section_depth,
-            "content_type": markdown_chunks[idx].content_type,
-            "chunk_char_count": len(chunks[idx]),
+            "section_title": chunk.section_title,
+            "section_depth": chunk.section_depth,
+            "content_type": chunk.content_type,
+            "chunk_strategy": chunk.chunk_strategy,
+            "parent_chunk_id": chunk.parent_chunk_id,
+            "stable_paragraph_id": chunk.stable_paragraph_id,
+            **({"page_index": chunk.page_index} if chunk.page_index is not None else {}),
+            "chunk_char_count": len(chunk.text),
             "source_url": source_url,
             "parse_status": "ready",
             "quality_status": "ready",
             "rag_status": "ready",
             **image_metadata,
         }
-        for idx in range(len(chunks))
+        for idx, chunk in enumerate(markdown_chunks)
     ]
     processing_metadatas = [
         {
@@ -405,9 +642,12 @@ def chunk_and_store(
         for metadata in ready_metadatas
     ]
 
-    collection = get_or_create_collection()
+    lock = _get_vectorization_lock(device_uuid, normalized_doc_id)
+    lock.acquire()
+    collection = None
     staged_ids: list[str] = []
     try:
+        collection = get_or_create_collection()
         existing_result = collection.get(
             where={"$and": [{"device_uuid": device_uuid}, {"doc_id": normalized_doc_id}]},
             include=["documents", "metadatas"],
@@ -416,12 +656,12 @@ def chunk_and_store(
             existing_result,
             expected_ids=legacy_ids,
             expected_chunks=chunks,
+            expected_metadata=ready_metadatas,
             device_uuid=device_uuid,
             doc_id=normalized_doc_id,
         )
         missing_indices = [idx for idx in range(len(chunks)) if idx not in reusable_ids]
         missing_chunks = [chunks[idx] for idx in missing_indices]
-        generation = uuid.uuid4().hex
         stage_by_index = {idx: f"{normalized_doc_id}_v_{generation}_chunk_{idx}" for idx in missing_indices}
         staged_ids = list(stage_by_index.values())
         ids = [reusable_ids.get(idx) or stage_by_index[idx] for idx in range(len(chunks))]
@@ -454,6 +694,19 @@ def chunk_and_store(
                 metadatas=[ready_metadatas[idx] for idx in sorted(reusable_ids)],
             )
 
+        fence_state = _claim_active_vector_generation(client, device_uuid, normalized_doc_id, generation)
+        if fence_state in ("deleting_or_missing", "superseded"):
+            # Never delete another writer's chunks; remove only chunks staged by this losing writer.
+            if staged_ids:
+                collection.delete(ids=staged_ids)
+                staged_ids = []
+            return {
+                "doc_id": normalized_doc_id,
+                "chunk_count": 0,
+                "collection_count": collection.count(),
+                "fenced_out": fence_state,
+            }
+
         stale_result = collection.get(
             where={"$and": [{"device_uuid": device_uuid}, {"doc_id": normalized_doc_id}]},
             include=["metadatas"],
@@ -473,12 +726,15 @@ def chunk_and_store(
                     continue
                 if str(metadata.get("doc_id") or "") != normalized_doc_id:
                     continue
+                # Cards and memories share document scope but have independent lifecycles.
+                if metadata.get("content_type") in ("handwritten_index_card", "learning_memory"):
+                    continue
                 if existing_id not in id_set:
                     stale_ids.append(existing_id)
         if stale_ids:
             collection.delete(ids=stale_ids)
     except Exception as exc:
-        if staged_ids:
+        if staged_ids and collection is not None:
             try:
                 collection.delete(ids=staged_ids)
             except Exception:
@@ -489,6 +745,8 @@ def chunk_and_store(
             "Chroma collection 向量维度不匹配。请使用新集合名（例如 "
             "`CHROMA_COLLECTION_NAME=readverse_chunks_qwen_v4_2048`），或清空旧测试集合后重试。"
         ) from exc
+    finally:
+        lock.release()
 
     return {
         "doc_id": normalized_doc_id,

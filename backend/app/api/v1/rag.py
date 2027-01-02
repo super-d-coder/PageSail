@@ -3,13 +3,19 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
+import math
+import re
 import time
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.deps import get_device_uuid
+from app.core.db import get_supabase_client
 from app.core.errors import internal_error
 from app.core.rate_limit import enforce_paid_rate_limit
+from app.core.scoped_db import scoped_client
 from app.schemas.rag import (
     RagInlineHit,
     RagInlineRequest,
@@ -21,14 +27,65 @@ from app.schemas.rag import (
     VectorSyncPullResponse,
     VectorSyncStatusResponse,
 )
+from app.services.hybrid_rag_service import (
+    fetch_lexical_chunk_rows, fuse_ranked_candidates_rrf, score_bm25_documents,
+)
+from app.services.memory_rag_service import (
+    authorized_memory_ids_for_metadatas, get_authorized_handwritten_card_ids,
+    is_handwritten_card_metadata_authorized, is_memory_metadata_authorized,
+)
+from app.services import rag_cache
+from app.services.rag_cache import (
+    _MAX_DEVICE_GENERATIONS,
+    _NON_DOCUMENT_TYPES,
+    _cache_lock,
+    _capture_cache_generation,
+    _device_cache_generations,
+    _global_cache_generation,
+    _inline_cache,
+    _inline_cache_key,
+    clear_inline_rag_cache,
+)
 from app.services.rerank_service import rerank_texts
 from app.services.vectorizer_service import embed_texts
-from app.utils.chroma_client import get_or_create_collection
+from app.utils.chroma_client import get_active_collection_name, get_collection_space, get_or_create_collection
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/rag", tags=["RAG"])
 
 _VECTOR_SYNC_VERSION_DIGEST_CHARS = 24
+
+
+def _cached_response(key: tuple, started_at: float) -> RagInlineResponse | None:
+    return rag_cache._cached_response(
+        key,
+        started_at,
+        get_authorized_ready_doc_ids=get_authorized_ready_doc_ids,
+        get_supabase_client_fn=get_supabase_client,
+        authorized_memory_ids_fn=authorized_memory_ids_for_metadatas,
+        get_authorized_handwritten_card_ids_fn=get_authorized_handwritten_card_ids,
+        time_module=time,
+    )
+
+
+def _cache_response(
+    key: tuple,
+    response: RagInlineResponse,
+    *,
+    device_uuid: str,
+    expected_generation: tuple[int, int],
+    metadatas: list[dict],
+) -> None:
+    rag_cache._cache_response(
+        key,
+        response,
+        device_uuid=device_uuid,
+        expected_generation=expected_generation,
+        metadatas=metadatas,
+        time_module=time,
+    )
 
 
 @dataclass
@@ -40,6 +97,14 @@ class RagCandidate:
     section_title: str | None
     content_type: str | None
     rerank_score: float | None = None
+    chunk_strategy: str | None = None
+    parent_chunk_id: str | None = None
+    stable_paragraph_id: str | None = None
+    page_index: int | None = None
+    source_origin: str | None = None
+    lexical_score: float | None = None
+    rrf_score: float | None = None
+    retrieval_channel: str = "vector"
 
 
 def _normalize_vector_metadata(metadata: object) -> dict:
@@ -78,6 +143,17 @@ def _build_vector_sync_version(
     return f"{collection_name}:{len(rows)}:{version_hash}"
 
 
+def _sanitize_upstream_diagnostic(raw: str, *, fallback: str = "upstream_error") -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return fallback
+    # Strip URL query strings (which may carry signed tokens) and cap length.
+    text = re.sub(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]+", r"\1?[redacted]", text)
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[redacted]", text)
+    text = re.sub(r"(?i)(api[_-]?key|token|secret|signature)=([^&\s'\"]+)", r"\1=[redacted]", text)
+    return text[:200] or fallback
+
+
 def _fetch_device_vector_snapshot(collection, device_uuid: str) -> tuple[list, list, list]:
     result = collection.get(
         where={"$and": [{"device_uuid": device_uuid}, {"rag_status": "ready"}]},
@@ -86,6 +162,50 @@ def _fetch_device_vector_snapshot(collection, device_uuid: str) -> tuple[list, l
     ids = list(result.get("ids") or [])
     documents = list(result.get("documents") or [])
     metadatas = list(result.get("metadatas") or [])
+    deleting_doc_ids: set[str] = set()
+    doc_ids = sorted({
+        str(meta.get("doc_id"))
+        for meta in metadatas
+        if isinstance(meta, dict)
+        and meta.get("doc_id")
+        and meta.get("content_type") not in ("learning_memory", "handwritten_index_card")
+    })
+    if doc_ids:
+        try:
+            doc_rows = (
+                scoped_client(get_supabase_client(), device_uuid)
+                .table("documents")
+                .select("id, parse_status")
+                .in_("id", doc_ids)
+                .execute()
+                .data
+                or []
+            )
+            deleting_doc_ids = {
+                str(row.get("id")) for row in doc_rows if row.get("parse_status") == "deleting"
+            }
+        except Exception:
+            # Keep offline Chroma-only snapshots usable when DB is unavailable;
+            # live deletions are filtered whenever Supabase responds.
+            pass
+    # Status and delta must hash the same authorized snapshot, even if Chroma deletion failed.
+    authorized = authorized_memory_ids_for_metadatas(device_uuid, metadatas)
+    cards = (
+        get_authorized_handwritten_card_ids(scoped_client(get_supabase_client(), device_uuid), device_uuid)
+        if any(isinstance(meta, dict) and meta.get("content_type") == "handwritten_index_card" for meta in metadatas)
+        else set()
+    )
+    excluded = {i for i, meta in enumerate(metadatas)
+                if isinstance(meta, dict) and (
+                    (meta.get("content_type") not in ("learning_memory", "handwritten_index_card")
+                     and str(meta.get("doc_id") or "") in deleting_doc_ids)
+                    or not is_memory_metadata_authorized(meta, authorized)
+                    or not is_handwritten_card_metadata_authorized(meta, cards)
+                )}
+    if excluded:
+        ids = [v for i, v in enumerate(ids) if i not in excluded]
+        documents = [v for i, v in enumerate(documents) if i not in excluded]
+        metadatas = [v for i, v in enumerate(metadatas) if i not in excluded]
     return ids, documents, metadatas
 
 
@@ -96,8 +216,9 @@ def _build_vector_sync_status_from_snapshot(
     metadatas: list,
 ) -> VectorSyncStatusResponse:
     device_vector_count = len(ids)
+    collection_name = get_active_collection_name()
     server_version = _build_vector_sync_version(
-        collection_name=settings.chroma_collection_name,
+        collection_name=collection_name,
         ids=ids,
         documents=documents,
         metadatas=metadatas,
@@ -106,7 +227,7 @@ def _build_vector_sync_status_from_snapshot(
         device_uuid=device_uuid,
         server_version=server_version,
         total_vectors=device_vector_count,
-        collection_name=settings.chroma_collection_name,
+        collection_name=collection_name,
     )
 
 
@@ -119,17 +240,23 @@ def _build_vector_sync_status(device_uuid: str) -> VectorSyncStatusResponse:
 def _build_trace(
     *,
     started_at: float,
+    collection_name: str,
+    scope_applied: bool,
+    space: str | None = None,
     requested_top_k: int,
     candidate_count: int,
     returned_count: int,
     rerank_applied: bool,
     rerank_error: str | None,
     degraded_note: str | None = None,
+    lexical_candidate_count: int = 0,
 ) -> RagRetrievalTrace:
     return RagRetrievalTrace(
         embedding_provider=settings.embedding_provider,
         embedding_model=settings.qwen_embedding_model,
-        collection_name=settings.chroma_collection_name,
+        collection_name=collection_name,
+        collection_version=f"{collection_name}:{space}" if space else collection_name,
+        scope_applied=scope_applied,
         requested_top_k=requested_top_k,
         candidate_count=candidate_count,
         returned_count=returned_count,
@@ -138,20 +265,36 @@ def _build_trace(
         rerank_model=settings.qwen_rerank_model if settings.rag_rerank_enabled else None,
         rerank_error=rerank_error,
         degraded_note=degraded_note,
+        hybrid_lexical_applied=lexical_candidate_count > 0,
+        lexical_candidate_count=lexical_candidate_count,
+        fusion_method="rrf" if lexical_candidate_count else "vector_only",
         latency_ms=max(0, round((time.perf_counter() - started_at) * 1000)),
     )
 
 
 def _candidate_to_hit(candidate: RagCandidate) -> RagInlineHit:
+    score = candidate.rerank_score
+    if score is None:
+        score = candidate.embedding_score
+        if candidate.retrieval_channel != "vector":
+            score = max(score, candidate.lexical_score or 0.0)
     return RagInlineHit(
         doc_id=candidate.doc_id,
         chunk_id=candidate.chunk_id,
         content=candidate.content,
-        score=candidate.rerank_score if candidate.rerank_score is not None else candidate.embedding_score,
+        score=score,
         embedding_score=candidate.embedding_score,
+        lexical_score=candidate.lexical_score,
+        rrf_score=candidate.rrf_score,
+        retrieval_channel=candidate.retrieval_channel,
         rerank_score=candidate.rerank_score,
         section_title=candidate.section_title,
         content_type=candidate.content_type,
+        source_origin=candidate.source_origin,
+        chunk_strategy=candidate.chunk_strategy,
+        parent_chunk_id=candidate.parent_chunk_id,
+        stable_paragraph_id=candidate.stable_paragraph_id,
+        page_index=candidate.page_index,
     )
 
 
@@ -163,11 +306,166 @@ def _metadata_text(metadata: dict, key: str) -> str | None:
     return text or None
 
 
+def _metadata_int(metadata: dict, key: str) -> int | None:
+    value = metadata.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _anchor_metadata(metadata: dict) -> dict:
+    return {
+        "chunk_strategy": _metadata_text(metadata, "chunk_strategy"),
+        "parent_chunk_id": _metadata_text(metadata, "parent_chunk_id"),
+        "stable_paragraph_id": _metadata_text(metadata, "stable_paragraph_id"),
+        "page_index": _metadata_int(metadata, "page_index"),
+    }
+
+
+def get_authorized_ready_doc_ids(device_uuid: str, doc_ids: set[str]) -> set[str]:
+    if not doc_ids:
+        return set()
+    try:
+        result = (
+            scoped_client(get_supabase_client(), device_uuid)
+            .table("documents")
+            .select("id")
+            .in_("id", sorted(doc_ids))
+            .eq("parse_status", "ready")
+            .execute()
+        )
+        return {str(row["id"]) for row in (result.data or []) if row.get("id")}
+    except Exception:
+        logger.warning("Could not verify ready documents; excluding document vectors")
+        return set()
+
+
+def _distance_to_similarity(raw_distance: object, *, space: str | None = None) -> float | None:
+    if isinstance(raw_distance, bool) or not isinstance(raw_distance, (float, int)):
+        return None
+    try:
+        distance = float(raw_distance)
+    except OverflowError:
+        return None
+    if not math.isfinite(distance):
+        return None
+    # Legacy L2 and unknown spaces historically use the same clipped score as cosine.
+    return max(0.0, min(1.0, 1.0 - distance))
+
+
+def _authorized_candidate_pool(
+    *, dense_rows: tuple[list, list, list], distances: list, lexical_rows: tuple[list, list, list],
+    device_uuid: str, allowed_doc_ids: set[str] | None, exclude_doc_id: str, space: str | None,
+) -> tuple[dict[str, RagCandidate], list[dict], bool]:
+    # Verify both channels in one snapshot so conflicting memory revisions fail closed.
+    metas = [*dense_rows[2], *lexical_rows[2]]
+    authorized = authorized_memory_ids_for_metadatas(device_uuid, metas)
+    cards = (
+        get_authorized_handwritten_card_ids(scoped_client(get_supabase_client(), device_uuid), device_uuid)
+        if any(isinstance(m, dict) and m.get("content_type") == "handwritten_index_card" for m in metas)
+        else set()
+    )
+    pool = {}
+    protected = []
+    rejected = set()
+    auth_rejected = False
+    document_ids = {
+        meta["doc_id"] for meta in metas
+        if isinstance(meta, dict) and meta.get("content_type") not in _NON_DOCUMENT_TYPES
+        and isinstance(meta.get("doc_id"), str) and meta["doc_id"]
+    }
+    ready_doc_ids = get_authorized_ready_doc_ids(device_uuid, document_ids)
+    for channel, rows in (("vector", dense_rows), ("lexical", lexical_rows)):
+        for idx, (cid, content, meta) in enumerate(zip(*rows)):
+            if not isinstance(cid, str) or not cid or cid in rejected:
+                continue
+            if not isinstance(meta, dict):
+                meta = {}
+            doc_id = meta.get("doc_id")
+            is_document = meta.get("content_type") not in _NON_DOCUMENT_TYPES
+            if not (is_memory_metadata_authorized(meta, authorized)
+                    and is_handwritten_card_metadata_authorized(meta, cards)
+                    and (not is_document or (isinstance(doc_id, str) and doc_id in ready_doc_ids))):
+                auth_rejected = True
+                rejected.add(cid)
+            elif (meta.get("device_uuid") != device_uuid or meta.get("rag_status") != "ready"
+                  or not isinstance(doc_id, str) or not doc_id or doc_id == exclude_doc_id
+                  or (allowed_doc_ids is not None and doc_id not in allowed_doc_ids)):
+                rejected.add(cid)
+            if cid in rejected:
+                pool.pop(cid, None)
+                continue
+            if cid in pool or not isinstance(content, str):
+                continue
+            score = 0.0
+            if channel == "vector":
+                score = _distance_to_similarity(distances[idx] if idx < len(distances) else None, space=space)
+                if score is None:
+                    continue
+            if not is_document:
+                protected.append(meta.copy())
+            pool[cid] = RagCandidate(
+                doc_id=doc_id, chunk_id=cid, content=content, embedding_score=score,
+                section_title=_metadata_text(meta, "section_title"), content_type=_metadata_text(meta, "content_type"),
+                source_origin=_metadata_text(meta, "source_origin"), retrieval_channel=channel, **_anchor_metadata(meta),
+            )
+    return pool, protected, auth_rejected
+
+
+def _rank_candidate_pool(
+    query: str, pool: dict[str, RagCandidate], *, capacity: int,
+) -> tuple[list[RagCandidate], int]:
+    vector_ids = [cid for cid, c in pool.items() if c.retrieval_channel == "vector"]
+    if not settings.rag_hybrid_lexical_enabled:
+        return [pool[cid] for cid in vector_ids], 0
+    scores = score_bm25_documents(query, [(cid, c.section_title or "", c.content) for cid, c in pool.items()])
+    lexical_ids = sorted((cid for cid in scores if scores[cid] > 0), key=scores.get, reverse=True)
+    if not lexical_ids:
+        return [pool[cid] for cid in vector_ids], 0
+    order, rrf, channels = fuse_ranked_candidates_rrf(
+        vector_ids, lexical_ids, k=settings.rag_hybrid_rrf_k, lexical_weight=settings.rag_hybrid_lexical_weight,
+    )
+    candidates = []
+    for cid in order[:capacity]:
+        candidate = pool[cid]
+        candidate.lexical_score = scores[cid] or None
+        candidate.rrf_score = rrf[cid]
+        candidate.retrieval_channel = channels[cid]
+        candidates.append(candidate)
+    return candidates, len(lexical_ids)
+
+
+def _should_apply_rerank(
+    candidates: list[RagCandidate], *, requested_top_k: int, rerank_enabled: bool,
+    score_gap_threshold: float,
+) -> bool:
+    if not rerank_enabled:
+        return False
+    if any(c.retrieval_channel == "lexical" for c in candidates):
+        return True
+    if len(candidates) <= 1:
+        return False
+    if score_gap_threshold <= 0 or len(candidates) > requested_top_k:
+        return True
+    scores = sorted((c.embedding_score for c in candidates), reverse=True)
+    return scores[0] - scores[1] <= score_gap_threshold
+
+
 def _select_eligible_candidates(
-    ranked: list[RagCandidate], min_score: float
+    ranked: list[RagCandidate], min_score: float, *, rerank_applied: bool = False,
+    min_rerank_score: float | None = None,
 ) -> tuple[list[RagCandidate], str | None]:
-    """P2-1：最低分兜底——仅保留 embedding_score >= min_score 的候选；全低于阈值则返回空 + degraded_note，避免库内无相关时强行回 topK 造成假关联。"""
-    eligible = [candidate for candidate in ranked if candidate.embedding_score >= min_score]
+    if rerank_applied:
+        if min_rerank_score is None:
+            min_rerank_score = settings.rag_min_rerank_score
+        eligible = [
+            candidate for candidate in ranked
+            if candidate.rerank_score is not None and candidate.rerank_score >= min_rerank_score
+        ]
+        return eligible, None if eligible else f"no_candidate_above_min_rerank_score({min_rerank_score:.2f})"
+    eligible = [
+        candidate for candidate in ranked
+        if candidate.embedding_score >= min_score
+        or (candidate.lexical_score is not None and candidate.lexical_score >= settings.rag_hybrid_min_lexical_score)
+    ]
     note = None if eligible else f"no_candidate_above_min_score({min_score:.2f})"
     return eligible, note
 
@@ -178,14 +476,30 @@ async def inline_rag_retrieve(
     device_uuid: str = Depends(get_device_uuid),
 ) -> RagInlineResponse:
     """Retrieve top-k related chunks for current reading text within device sandbox."""
+    return await anyio.to_thread.run_sync(_inline_rag_retrieve_sync, payload, device_uuid)
+
+
+def _inline_rag_retrieve_sync(payload: RagInlineRequest, device_uuid: str) -> RagInlineResponse:
     started_at = time.perf_counter()
     try:
         query = payload.current_text.strip()
-        if not query:
+        requested_top_k = payload.top_k
+        collection_name = get_active_collection_name()
+        exclude_doc_id = (payload.exclude_doc_id or "").strip()
+        scope_applied = payload.scope_doc_ids is not None
+        allowed_doc_ids = None
+        normalized_scope = None
+        if payload.scope_doc_ids is not None:
+            allowed_doc_ids = {doc.strip() for doc in payload.scope_doc_ids} - {"", exclude_doc_id}
+            normalized_scope = sorted(allowed_doc_ids)
+        if normalized_scope == [] or not query:
             return RagInlineResponse(
                 hits=[],
                 trace=_build_trace(
                     started_at=started_at,
+                    collection_name=collection_name,
+                    scope_applied=scope_applied,
+                    degraded_note="empty_scope" if normalized_scope == [] else None,
                     requested_top_k=payload.top_k,
                     candidate_count=0,
                     returned_count=0,
@@ -194,14 +508,24 @@ async def inline_rag_retrieve(
                 ),
             )
 
+        cache_key = _inline_cache_key(
+            device_uuid, query, requested_top_k, exclude_doc_id, normalized_scope, collection_name
+        )
+        if cache_key is not None:
+            cached = _cached_response(cache_key, started_at)
+            if cached is not None:
+                return cached
+            generation = _capture_cache_generation(device_uuid)
+
         query_embedding = embed_texts([query])[0]
-        requested_top_k = payload.top_k
         # Pull extra candidates so we can safely filter out current reading doc.
         query_top_k = min(max(requested_top_k * 6, requested_top_k + 8), 30)
         collection = get_or_create_collection()
-        exclude_doc_id = (payload.exclude_doc_id or "").strip()
-        query_conditions = [{"device_uuid": device_uuid}, {"rag_status": "ready"}]
-        if exclude_doc_id:
+        collection_space = get_collection_space(collection)
+        query_conditions: list[dict] = [{"device_uuid": device_uuid}, {"rag_status": "ready"}]
+        if normalized_scope is not None:
+            query_conditions.append({"doc_id": {"$in": normalized_scope}})
+        elif exclude_doc_id:
             query_conditions.append({"doc_id": {"$ne": exclude_doc_id}})
         query_filter = {"$and": query_conditions}
         result = collection.query(
@@ -219,36 +543,33 @@ async def inline_rag_retrieve(
         ids = ids_nested[0] if ids_nested else []
         docs = docs_nested[0] if docs_nested else []
         metas = metas_nested[0] if metas_nested else []
-        distances = distances_nested[0] if distances_nested else []
+        distances = distances_nested[0] or []
 
-        candidates: list[RagCandidate] = []
-        seen_chunk_ids: set[str] = set()
-        for idx, chunk_id in enumerate(ids):
-            metadata = metas[idx] if idx < len(metas) and isinstance(metas[idx], dict) else {}
-            doc_id = str(metadata.get("doc_id", ""))
-            if exclude_doc_id and doc_id == exclude_doc_id:
-                continue
-            normalized_chunk_id = str(chunk_id)
-            if normalized_chunk_id in seen_chunk_ids:
-                continue
-            seen_chunk_ids.add(normalized_chunk_id)
-            distance = float(distances[idx]) if idx < len(distances) and distances[idx] is not None else 0.0
-            score = max(0.0, 1.0 - distance)
-            candidates.append(
-                RagCandidate(
-                    doc_id=doc_id,
-                    chunk_id=normalized_chunk_id,
-                    content=str(docs[idx] if idx < len(docs) else ""),
-                    embedding_score=score,
-                    section_title=str(metadata.get("section_title", "")) or None,
-                    content_type=str(metadata.get("content_type", "")) or None,
-                )
+        lexical_rows = ([], [], [])
+        if settings.rag_hybrid_lexical_enabled:
+            lexical_rows = fetch_lexical_chunk_rows(
+                collection, where=query_filter, query=query, limit=settings.rag_hybrid_max_lexical_candidates,
             )
+        pool, candidate_metadatas, auth_rejected = _authorized_candidate_pool(
+            dense_rows=(ids, docs, metas), distances=distances, lexical_rows=lexical_rows,
+            device_uuid=device_uuid, allowed_doc_ids=allowed_doc_ids, exclude_doc_id=exclude_doc_id,
+            space=collection_space,
+        )
+        if auth_rejected:
+            cache_key = None
+        candidates, lexical_count = _rank_candidate_pool(
+            query, pool, capacity=max(query_top_k, settings.rag_rerank_top_n * 2),
+        )
 
         rerank_applied = False
         rerank_error = None
         ranked_candidates = candidates
-        if settings.rag_rerank_enabled and len(candidates) > 1:
+        if _should_apply_rerank(
+            candidates,
+            requested_top_k=requested_top_k,
+            rerank_enabled=settings.rag_rerank_enabled,
+            score_gap_threshold=settings.rag_rerank_score_gap_threshold,
+        ):
             try:
                 rerank_top_n = min(max(settings.rag_rerank_top_n, requested_top_k), len(candidates))
                 rerank_results = rerank_texts(
@@ -257,57 +578,63 @@ async def inline_rag_retrieve(
                     top_n=rerank_top_n,
                 )
                 reranked: list[RagCandidate] = []
-                used_indices: set[int] = set()
                 for item in rerank_results:
                     if item.index < 0 or item.index >= len(candidates):
                         continue
                     candidate = candidates[item.index]
                     candidate.rerank_score = item.score
                     reranked.append(candidate)
-                    used_indices.add(item.index)
-                reranked.extend(
-                    candidate for idx, candidate in enumerate(candidates) if idx not in used_indices
-                )
-                ranked_candidates = reranked
-                rerank_applied = bool(rerank_results)
+                if reranked:
+                    # P0-2: unranked candidates cannot pass the rerank score gate.
+                    ranked_candidates = reranked
+                    rerank_applied = True
+                else:
+                    rerank_applied = False
+                    rerank_error = "empty_rerank_results"
+                    logger.warning("Rerank returned no valid indices; using retrieval order")
             except Exception as exc:
-                rerank_error = str(exc)
+                rerank_error = _sanitize_upstream_diagnostic(str(exc), fallback="rerank_failed")
 
         eligible_candidates, degraded_note = _select_eligible_candidates(
-            ranked_candidates, settings.rag_min_embedding_score
+            ranked_candidates, settings.rag_min_embedding_score,
+            rerank_applied=rerank_applied, min_rerank_score=settings.rag_min_rerank_score,
         )
 
         selected: list[RagCandidate] = []
-        per_doc_count: dict[str, int] = {}
+        max_per_doc = max(1, int(settings.rag_max_per_doc))
+        per_doc_kind_count: dict[tuple[str, bool], int] = {}
         for candidate in eligible_candidates:
-            if per_doc_count.get(candidate.doc_id, 0) >= 2 and len(eligible_candidates) > requested_top_k:
+            is_memory = candidate.content_type == "learning_memory"
+            key = (candidate.doc_id, is_memory)
+            count = per_doc_kind_count.get(key, 0)
+            if count >= (1 if is_memory else max_per_doc):
                 continue
             selected.append(candidate)
-            per_doc_count[candidate.doc_id] = per_doc_count.get(candidate.doc_id, 0) + 1
+            per_doc_kind_count[key] = count + 1
             if len(selected) >= requested_top_k:
                 break
-        if len(selected) < requested_top_k:
-            selected_ids = {candidate.chunk_id for candidate in selected}
-            for candidate in eligible_candidates:
-                if candidate.chunk_id in selected_ids:
-                    continue
-                selected.append(candidate)
-                if len(selected) >= requested_top_k:
-                    break
 
         hits = [_candidate_to_hit(candidate) for candidate in selected[:requested_top_k]]
-        return RagInlineResponse(
+        response = RagInlineResponse(
             hits=hits,
             trace=_build_trace(
                 started_at=started_at,
+                collection_name=collection_name,
+                space=collection_space,
+                scope_applied=scope_applied,
                 requested_top_k=requested_top_k,
                 candidate_count=len(candidates),
+                lexical_candidate_count=lexical_count,
                 returned_count=len(hits),
                 rerank_applied=rerank_applied,
                 rerank_error=rerank_error,
                 degraded_note=degraded_note,
             ),
         )
+        if cache_key is not None and rerank_error is None:
+            _cache_response(cache_key, response, device_uuid=device_uuid, expected_generation=generation,
+                            metadatas=candidate_metadatas)
+        return response
     except Exception as exc:
         raise internal_error(exc, label="Inline RAG failed") from exc
 
@@ -318,7 +645,7 @@ async def vector_sync_status(
 ) -> VectorSyncStatusResponse:
     """Return current server-side vector status for this device sandbox."""
     try:
-        return _build_vector_sync_status(device_uuid)
+        return await anyio.to_thread.run_sync(_build_vector_sync_status, device_uuid)
     except Exception as exc:
         raise internal_error(exc, label="Vector sync status failed") from exc
 
@@ -329,7 +656,7 @@ async def vector_sync_pull(
 ) -> VectorSyncPullResponse:
     """Return latest vector sync snapshot; used by client as pull-based sync skeleton."""
     try:
-        status = _build_vector_sync_status(device_uuid)
+        status = await anyio.to_thread.run_sync(_build_vector_sync_status, device_uuid)
         return VectorSyncPullResponse(
             synced=True,
             device_uuid=status.device_uuid,
@@ -352,6 +679,10 @@ async def vector_sync_pull_delta(
     - If client version matches server version, return empty delta.
     - Otherwise return a bounded full snapshot for this device.
     """
+    return await anyio.to_thread.run_sync(_vector_sync_pull_delta_sync, payload, device_uuid)
+
+
+def _vector_sync_pull_delta_sync(payload: VectorSyncDeltaRequest, device_uuid: str) -> VectorSyncDeltaResponse:
     try:
         collection = get_or_create_collection()
         ids, docs, metas = _fetch_device_vector_snapshot(collection, device_uuid)
@@ -394,10 +725,12 @@ async def vector_sync_pull_delta(
                         source_url=_metadata_text(metadata, "source_url"),
                         section_title=_metadata_text(metadata, "section_title"),
                         content_type=_metadata_text(metadata, "content_type"),
+                        source_origin=_metadata_text(metadata, "source_origin"),
                         parse_status=_metadata_text(metadata, "parse_status"),
                         quality_status=_metadata_text(metadata, "quality_status"),
                         quality_reason_code=_metadata_text(metadata, "quality_reason_code"),
                         rag_status=_metadata_text(metadata, "rag_status"),
+                        **_anchor_metadata(metadata),
                     ),
                 )
             )

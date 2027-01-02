@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState, type CSSProperties } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { ReaderOutlineItem } from '../lib/readerOutline';
+import { MathRichText } from './MathRichText';
 
 type Props = {
   items: ReaderOutlineItem[];
@@ -53,14 +54,15 @@ export function ReaderOutlineContents({ items, blocks, currentIndex, activeId, o
           {parent && <button aria-label={`${folded ? '展开' : '收起'}${item.title}`} aria-expanded={!folded}
             onClick={() => setExpanded(previous => new Map(previous).set(item.paragraphId, folded))}><ChevronRight size={16} style={{ transform: folded ? undefined : 'rotate(90deg)' }} /></button>}
           <button aria-current={visibleHeading === item.paragraphId ? 'location' : undefined}
-            onClick={() => onJump(item.paragraphId)}>{item.title}</button>
+            onClick={() => onJump(item.paragraphId)}><MathRichText text={item.title} inline compact /></button>
         </div>;
       })}
     </div>
     <div className="outline-progress" role="progressbar" aria-label="阅读进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
       style={{ '--read-percent': percent + '%' } as CSSProperties}>
       <span className="outline-ring" aria-hidden="true" />
-      <span>阅读进度 <b>{percent}%</b></span><small>{current} / {blocks.length} 段</small>
+      <span>阅读进度 <b className="tabular-nums">{percent}%</b></span>
+      <small className="tabular-nums">{current} / {blocks.length} 段</small>
       <span className="outline-track" aria-hidden="true"><i /></span>
     </div>
   </>;

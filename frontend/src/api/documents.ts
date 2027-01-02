@@ -11,6 +11,7 @@ import type {
 export type CreateDocumentPayload = {
   title: string;
   raw_content: string;
+  document_purpose?: 'study' | 'record' | null;
 };
 
 export type CreateDocumentResponse = {
@@ -96,15 +97,23 @@ export const updateDocumentTitle = (docId: string, title: string) =>
     body: JSON.stringify({ title }),
   });
 
-export const uploadDocument = async (file: File, queueTaskId?: string): Promise<UploadDocumentResponse> => {
+export const uploadDocument = async (
+  file: File,
+  queueTaskId?: string,
+  documentPurpose?: 'study' | 'record' | null,
+): Promise<UploadDocumentResponse> => {
   const formData = new FormData();
   formData.append('file', file);
+  if (documentPurpose) {
+    formData.append('document_purpose', documentPurpose);
+  }
   const fingerprint = `${file.name}:${file.size}:${file.lastModified}`;
   return withPersistentIdempotency('file', fingerprint, (key) =>
     apiFetch<UploadDocumentResponse>('/api/v1/documents/upload', {
       method: 'POST',
       headers: { 'X-Idempotency-Key': key },
       body: formData,
+      timeoutMs: 60_000,
     }), queueTaskId ? idempotencyKeyForTask(queueTaskId, 'file', fingerprint) : undefined);
 };
 
@@ -117,15 +126,18 @@ export const importLinkDocument = (payload: ImportLinkDocumentPayload, queueTask
       method: 'POST',
       headers: { 'X-Idempotency-Key': key },
       body: JSON.stringify(payload),
+      timeoutMs: 90_000,
     }), queueTaskId ? idempotencyKeyForTask(queueTaskId, 'link', payload.url) : undefined);
 
 export const uploadVoiceNote = async (payload: {
   file: File;
   durationSec: number;
   note?: string;
+  document_purpose?: 'study' | 'record';
 }, queueTaskId?: string): Promise<CreateDocumentResponse> => {
   const formData = new FormData();
   formData.append('file', payload.file);
+  if (payload.document_purpose) formData.append('document_purpose', payload.document_purpose);
   formData.append('duration_sec', String(payload.durationSec));
   formData.append('note', payload.note?.trim() ?? '');
   const fingerprint = `${payload.file.name}:${payload.file.size}:${payload.durationSec}:${payload.note || ''}`;
@@ -134,5 +146,6 @@ export const uploadVoiceNote = async (payload: {
       method: 'POST',
       headers: { 'X-Idempotency-Key': key },
       body: formData,
+      timeoutMs: 60_000,
     }), queueTaskId ? idempotencyKeyForTask(queueTaskId, 'voice', fingerprint) : undefined);
 };

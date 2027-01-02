@@ -17,6 +17,8 @@ export type VectorSyncProgress = {
   retained: number;
 };
 
+let activeVectorSyncGeneration = 0;
+
 export const syncAllVectorDeltaPages = async (options?: {
   docIds?: string[];
   excludedDocIds?: string[];
@@ -34,6 +36,7 @@ export const syncAllVectorDeltaPages = async (options?: {
   const previousMeta = readLocalVectorSyncMeta();
   const pullPage = options?.pullPage ?? pullVectorSyncDelta;
   const targeted = Boolean(options?.docIds?.length);
+  const startedGeneration = activeVectorSyncGeneration;
   const localSnapshot = readLocalVectorStore();
   let cursor =
     !targeted &&
@@ -45,7 +48,8 @@ export const syncAllVectorDeltaPages = async (options?: {
   let batch = 0;
   let versionRestarts = 0;
   let activePageVersion = cursor ? previousMeta?.version : undefined;
-  let targetedChunks: VectorSyncDeltaResponse['chunks'] = [];
+  let stagedChunks: VectorSyncDeltaResponse['chunks'] = [];
+  let stagingFullSync = false;
   let synced = cursor ? previousMeta?.syncedChunkCount || 0 : 0;
   let snapshot: LocalVectorStoreSnapshot | null = null;
   let lastResponse: VectorSyncDeltaResponse | null = null;
@@ -71,7 +75,8 @@ export const syncAllVectorDeltaPages = async (options?: {
       cursor = undefined;
       synced = 0;
       batch = 0;
-      targetedChunks = [];
+      stagedChunks = [];
+      stagingFullSync = false;
       activePageVersion = undefined;
       if (previousMeta) previousMeta.isComplete = false;
       if (++versionRestarts > 3) {
@@ -82,6 +87,7 @@ export const syncAllVectorDeltaPages = async (options?: {
     activePageVersion = response.server_version;
 
     const isUnchangedCompleteSnapshot =
+      !cursor &&
       !targeted &&
       !response.is_full_sync &&
       !response.chunks.length &&
@@ -95,9 +101,9 @@ export const syncAllVectorDeltaPages = async (options?: {
         snapshot = applyVectorSyncDelta({ ...response, is_full_sync: true }).snapshot;
         await ensureLocalVectorStorePersisted();
       }
-      if (!snapshot) {
-        // Metadata claimed completion but the local payload is absent. Restart
-        // without last_version so the server returns a real full snapshot.
+      if (!snapshot || (snapshot.version && snapshot.version !== response.server_version)) {
+        // Metadata claimed completion but the local payload is absent or stale.
+        // Restart without last_version so the server returns a real full snapshot.
         cursor = undefined;
         synced = 0;
         batch = 0;
@@ -114,38 +120,61 @@ export const syncAllVectorDeltaPages = async (options?: {
       break;
     }
 
-    if (targeted) {
-      targetedChunks.push(...response.chunks);
+    if (!targeted && !cursor && response.is_full_sync && response.has_more) {
+      stagingFullSync = true;
+    }
+    if (targeted || stagingFullSync) {
+      stagedChunks.push(...response.chunks);
       synced += response.returned_count ?? response.chunks.length;
       cursor = response.next_cursor || undefined;
-      if (response.has_more && cursor) {
-        options?.onProgress?.({ batch, synced, total: synced + 1, retained: localSnapshot?.chunks.length ?? 0 });
+      if (response.has_more) {
+        if (!cursor) throw new Error('向量同步缺少下一页游标');
+        options?.onProgress?.({
+          batch,
+          synced,
+          total: targeted ? synced + 1 : response.total_vectors,
+          retained: localSnapshot?.chunks.length ?? 0,
+        });
         continue;
       }
       const completeResponse = {
         ...response,
-        chunks: targetedChunks,
-        returned_count: targetedChunks.length,
+        chunks: stagedChunks,
+        returned_count: stagedChunks.length,
         has_more: false,
         next_cursor: null,
-        is_full_sync: false,
+        is_full_sync: !targeted,
       };
+      if (!targeted && activeVectorSyncGeneration !== startedGeneration) {
+        // A newer targeted sync already committed while this full sync was in flight.
+        snapshot = readLocalVectorStore() ?? localSnapshot;
+        lastResponse = completeResponse;
+        break;
+      }
       snapshot = applyVectorSyncDelta(completeResponse, {
         excludedDocIds: options?.excludedDocIds ?? getEvictedVectorDocIds(),
         replacedDocIds: options?.docIds,
       }).snapshot;
-      await ensureLocalVectorStorePersisted();
+      const persistResult = await ensureLocalVectorStorePersisted();
+      if (targeted && persistResult.ok) {
+        activeVectorSyncGeneration += 1;
+      }
       lastResponse = completeResponse;
       saveVectorSyncFromDelta(completeResponse, {
-        syncedChunkCount: 0,
+        syncedChunkCount: targeted ? 0 : synced,
         retainedChunkCount: snapshot.chunks.length,
-        isComplete: false,
+        isComplete: !targeted && persistResult.ok,
         lastCursor: null,
       });
       options?.onProgress?.({ batch, synced, total: synced, retained: snapshot.chunks.length });
       break;
     }
 
+    if (!targeted && activeVectorSyncGeneration !== startedGeneration) {
+      snapshot = readLocalVectorStore() ?? localSnapshot;
+      lastResponse = response;
+      break;
+    }
     const applied = applyVectorSyncDelta(response, {
       excludedDocIds: options?.excludedDocIds ?? getEvictedVectorDocIds(),
       appendFullSyncPage: Boolean(cursor),
@@ -153,22 +182,20 @@ export const syncAllVectorDeltaPages = async (options?: {
     snapshot = applied.snapshot;
     // Persist the page before advancing the resumable cursor. A force-stop can
     // replay a page, but must never skip one that existed only in memory.
-    await ensureLocalVectorStorePersisted();
+    const persistResult = await ensureLocalVectorStorePersisted();
     synced += response.returned_count ?? response.chunks.length;
     cursor = response.next_cursor || undefined;
     lastResponse = response;
     saveVectorSyncFromDelta(response, {
-      syncedChunkCount: targeted ? 0 : synced,
+      syncedChunkCount: synced,
       retainedChunkCount: snapshot.chunks.length,
-      // A targeted refresh does not prove the rest of the server snapshot is
-      // current. Force the next global sync to start a full paginated pass.
-      isComplete: targeted ? false : !response.has_more,
-      lastCursor: targeted ? null : cursor || null,
+      isComplete: !response.has_more && persistResult.ok,
+      lastCursor: persistResult.ok ? (cursor || null) : (previousMeta?.lastCursor || null),
     });
     options?.onProgress?.({
       batch,
       synced,
-      total: targeted ? synced + (response.has_more ? 1 : 0) : response.total_vectors,
+      total: response.total_vectors,
       retained: snapshot.chunks.length,
     });
     if (!lastResponse.has_more || !cursor) {

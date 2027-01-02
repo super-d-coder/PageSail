@@ -1,6 +1,7 @@
 export type RagHitSource = 'bm25_local' | 'on_device_vector' | 'cloud';
 export type LegacyRagHitSource = 'local';
 export type RagHitSourceValue = RagHitSource | LegacyRagHitSource;
+export type SourceOrigin = 'original_doc' | 'user_note' | 'ai_verified_note';
 
 export type RagInlineHit = {
   doc_id: string;
@@ -10,14 +11,20 @@ export type RagInlineHit = {
   embedding_score?: number | null;
   rerank_score?: number | null;
   rag_hit_source?: RagHitSourceValue | null;
+  source_origin?: SourceOrigin | null;
   section_title?: string | null;
   content_type?: string | null;
+  chunk_strategy?: string | null;
+  parent_chunk_id?: string | null;
+  stable_paragraph_id?: string | null;
+  page_index?: number | null;
 };
 
 export type RagInlineRequest = {
   current_text: string;
   top_k?: number;
   exclude_doc_id?: string;
+  scope_doc_ids?: string[] | null;
 };
 
 export type RagInlineResponse = {
@@ -38,6 +45,9 @@ export type RagRetrievalTrace = {
   rerank_error?: string | null;
   degraded_note?: string | null;
   latency_ms: number;
+  collection_version?: string;
+  scope_applied?: boolean;
+  cache_hit?: boolean;
 };
 
 export type VectorSyncStatusResponse = {
@@ -70,10 +80,15 @@ export type VectorChunkItem = {
   source_url?: string | null;
   section_title?: string | null;
   content_type?: string | null;
+  chunk_strategy?: string | null;
+  parent_chunk_id?: string | null;
+  stable_paragraph_id?: string | null;
+  page_index?: number | null;
   parse_status?: string | null;
   quality_status?: string | null;
   quality_reason_code?: string | null;
   rag_status?: string | null;
+  source_origin?: SourceOrigin | null;
 };
 
 export type VectorSyncDeltaResponse = {

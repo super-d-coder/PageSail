@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import { buildApiUrl } from '../api/client';
 import { getOrCreateDeviceSecret, getOrCreateDeviceUUID } from '../utils/device';
 
@@ -47,7 +48,18 @@ const getStorage = (): Storage | null => {
 
 const canUseIndexedDb = (): boolean => typeof indexedDB !== 'undefined';
 
-const createBlobKey = (kind: AudioCacheKind, ownerId: string) => `audio_${kind}_${ownerId}`;
+const scopedDeviceUuid = (): string => {
+  try {
+    return getOrCreateDeviceUUID();
+  } catch {
+    return 'volatile-device';
+  }
+};
+
+const scopedAudioMetaKey = (): string => `${AUDIO_CACHE_META_KEY}:${scopedDeviceUuid()}`;
+
+const createBlobKey = (kind: AudioCacheKind, ownerId: string) =>
+  `${scopedDeviceUuid()}:audio_${kind}_${ownerId}`;
 
 const isBrowserOffline = (): boolean =>
   typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -85,7 +97,7 @@ const readAudioCacheIndex = (): AudioCacheRecord[] => {
     return [];
   }
 
-  const raw = storage.getItem(AUDIO_CACHE_META_KEY);
+  const raw = storage.getItem(scopedAudioMetaKey());
   if (!raw) {
     return [];
   }
@@ -106,7 +118,7 @@ const writeAudioCacheIndex = (records: AudioCacheRecord[]): void => {
   if (!storage) {
     return;
   }
-  storage.setItem(AUDIO_CACHE_META_KEY, JSON.stringify(records));
+  storage.setItem(scopedAudioMetaKey(), JSON.stringify(records));
 };
 
 const openAudioCacheDb = async (): Promise<IDBDatabase> =>
@@ -131,15 +143,20 @@ const putAudioBlobRecord = async (blobKey: string, record: CachedBlobRecord): Pr
   }
 
   const db = await openAudioCacheDb();
-  await new Promise<void>((resolve, reject) => {
-    const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
-    store.put(record, blobKey);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () =>
-      reject(transaction.error ?? new Error('write audio cache blob failed'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
+      store.put(record, blobKey);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () =>
+        reject(transaction.error ?? new Error('write audio cache blob failed'));
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error('write audio cache blob aborted'));
+    });
+  } finally {
+    db.close();
+  }
 };
 
 const deleteAudioBlobRecord = async (blobKey: string): Promise<void> => {
@@ -149,15 +166,20 @@ const deleteAudioBlobRecord = async (blobKey: string): Promise<void> => {
   }
 
   const db = await openAudioCacheDb();
-  await new Promise<void>((resolve, reject) => {
-    const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readwrite');
-    const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
-    store.delete(blobKey);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () =>
-      reject(transaction.error ?? new Error('delete audio cache blob failed'));
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
+      store.delete(blobKey);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () =>
+        reject(transaction.error ?? new Error('delete audio cache blob failed'));
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error('delete audio cache blob aborted'));
+    });
+  } finally {
+    db.close();
+  }
 };
 
 const listAudioBlobKeys = async (): Promise<string[]> => {
@@ -183,15 +205,18 @@ const getAudioBlobRecord = async (blobKey: string): Promise<CachedBlobRecord | n
   }
 
   const db = await openAudioCacheDb();
-  const result = await new Promise<CachedBlobRecord | null>((resolve, reject) => {
-    const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readonly');
-    const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
-    const request = store.get(blobKey);
-    request.onsuccess = () => resolve((request.result as CachedBlobRecord | undefined) ?? null);
-    request.onerror = () => reject(request.error ?? new Error('read audio cache blob failed'));
-  });
-  db.close();
-  return result;
+  try {
+    return await new Promise<CachedBlobRecord | null>((resolve, reject) => {
+      const transaction = db.transaction(AUDIO_CACHE_STORE_NAME, 'readonly');
+      const store = transaction.objectStore(AUDIO_CACHE_STORE_NAME);
+      const request = store.get(blobKey);
+      request.onsuccess = () => resolve((request.result as CachedBlobRecord | undefined) ?? null);
+      request.onerror = () => reject(request.error ?? new Error('read audio cache blob failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('read audio cache blob aborted'));
+    });
+  } finally {
+    db.close();
+  }
 };
 
 const createObjectUrlForBlob = (blobKey: string, blob: Blob): string => {
@@ -223,7 +248,10 @@ export const listCachedAudioRecords = async (
 export const isAudioCached = async (
   kind: AudioCacheKind,
   ownerId: string,
-): Promise<boolean> => Boolean(await getCachedAudioRecord(kind, ownerId));
+): Promise<boolean> => {
+  const record = await getCachedAudioRecord(kind, ownerId);
+  return Boolean(record && await getAudioBlobRecord(record.blobKey));
+};
 
 export const cacheAudioFile = async (params: {
   kind: AudioCacheKind;
@@ -236,18 +264,31 @@ export const cacheAudioFile = async (params: {
   transcript?: unknown;
   durationSec?: number | null;
   sourceDocIds?: string[] | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<AudioCacheRecord> => {
-  const response = await fetch(buildAudioProxyUrl(params.remoteUrl), {
-    headers: {
-      'X-Device-UUID': getOrCreateDeviceUUID(),
-      'X-Device-Secret': getOrCreateDeviceSecret(),
-    },
-  });
-  if (!response.ok) {
-    throw new Error(`Audio download failed: ${response.status}`);
+  const controller = new AbortController();
+  const handleExternalAbort = () => controller.abort();
+  if (params.signal?.aborted) {
+    handleExternalAbort();
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  } else {
+    params.signal?.addEventListener('abort', handleExternalAbort, { once: true });
   }
+  const timeoutId = setTimeout(() => controller.abort(), params.timeoutMs ?? 45_000);
+  try {
+    const response = await fetch(buildAudioProxyUrl(params.remoteUrl), {
+      headers: {
+        'X-Device-UUID': getOrCreateDeviceUUID(),
+        'X-Device-Secret': getOrCreateDeviceSecret(),
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Audio download failed: ${response.status}`);
+    }
 
-  const blob = await response.blob();
+    const blob = await response.blob();
   const mimeType = blob.type || response.headers.get('content-type') || 'audio/mpeg';
   const blobKey = createBlobKey(params.kind, params.ownerId);
   await putAudioBlobRecord(blobKey, { blob, mimeType });
@@ -279,16 +320,43 @@ export const cacheAudioFile = async (params: {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     objectUrlStore.delete(evicted.blobKey);
   }
-  return record;
+    return record;
+  } finally {
+    clearTimeout(timeoutId);
+    params.signal?.removeEventListener('abort', handleExternalAbort);
+  }
 };
+
+export async function saveLocalPodcast(blob: Blob, metadata: Pick<AudioCacheRecord,
+  'ownerId' | 'title' | 'theme' | 'transcript' | 'scriptText' | 'durationSec' | 'sourceDocIds'>, kind: AudioCacheKind = 'document') {
+  const blobKey = createBlobKey(kind, metadata.ownerId) + '_' + uuidv4();
+  await putAudioBlobRecord(blobKey, { blob, mimeType: blob.type });
+  const record: AudioCacheRecord = { ...metadata, kind, blobKey, remoteUrl: '',
+    mimeType: blob.type, cachedAt: new Date().toISOString(), byteSize: blob.size };
+  const index = readAudioCacheIndex();
+  const next = [record, ...index.filter(item => item.kind !== kind || item.ownerId !== record.ownerId)].slice(0, 100);
+  try {
+    writeAudioCacheIndex(next);
+  } catch (error) {
+    await deleteAudioBlobRecord(blobKey);
+    throw error;
+  }
+  for (const old of index.filter(item => !next.includes(item))) {
+    await deleteAudioBlobRecord(old.blobKey);
+    const url = objectUrlStore.get(old.blobKey);
+    if (url) URL.revokeObjectURL(url);
+    objectUrlStore.delete(old.blobKey);
+  }
+}
 
 export const resolvePreferredAudioSource = async (
   kind: AudioCacheKind,
   ownerId: string,
   remoteUrl: string | null | undefined,
+  accepts: (record: AudioCacheRecord) => boolean = () => true,
 ): Promise<ResolveAudioSourceResult> => {
   const cached = await getCachedAudioRecord(kind, ownerId);
-  if (cached) {
+  if (cached && accepts(cached)) {
     const blobRecord = await getAudioBlobRecord(cached.blobKey);
     if (blobRecord?.blob) {
       return {
@@ -313,6 +381,19 @@ export const resolvePreferredAudioSource = async (
   throw new Error('No cached audio or remote audio available');
 };
 
+export async function resolveArchiveAudio(params: Parameters<typeof cacheAudioFile>[0]) {
+  const matches = (r: AudioCacheRecord) => !params.podcastId || r.podcastId === params.podcastId;
+  const source = await resolvePreferredAudioSource(params.kind, params.ownerId, params.remoteUrl, matches);
+  if (source.source === 'local') return source;
+  try {
+    await cacheAudioFile(params);
+    return await resolvePreferredAudioSource(params.kind, params.ownerId, null, matches);
+  } catch (error) {
+    console.warn("[AudioCache] Unable to save podcast for offline playback", error);
+    return source;
+  }
+}
+
 export const removeCachedAudio = async (
   kind: AudioCacheKind,
   ownerId: string,
@@ -336,12 +417,16 @@ export const removeCachedAudio = async (
 };
 
 export const clearAllCachedAudio = async (): Promise<void> => {
-  await Promise.all((await listAudioBlobKeys()).map(deleteAudioBlobRecord));
+  const prefix = `${scopedDeviceUuid()}:`;
+  const deviceBlobKeys = (await listAudioBlobKeys()).filter((key) => key.startsWith(prefix));
+  await Promise.all(deviceBlobKeys.map(deleteAudioBlobRecord));
 
-  objectUrlStore.forEach((objectUrl) => {
-    URL.revokeObjectURL(objectUrl);
-  });
-  objectUrlStore.clear();
+  for (const [key, objectUrl] of objectUrlStore.entries()) {
+    if (key.startsWith(prefix)) {
+      URL.revokeObjectURL(objectUrl);
+      objectUrlStore.delete(key);
+    }
+  }
 
   writeAudioCacheIndex([]);
 };

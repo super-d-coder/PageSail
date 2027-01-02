@@ -1,9 +1,9 @@
-import { updateMindSyncProgress } from '../api/mindSync';
-import { updateDocumentPodcastProgress } from '../api/documentPodcast';
+import { updatePodcastEpisodeProgress } from '../api/podcasts';
 import { useAppStore, type AudioKind } from '../store/useAppStore';
 
 export type AppView =
   | 'home'
+  | 'inbox'
   | 'reader'
   | 'player'
   | 'archive'
@@ -22,16 +22,17 @@ type TransitionParams = {
 };
 
 type RootNavState = { readverse: true; kind: 'root' };
-type ViewNavState = { readverse: true; kind: 'view'; view: AppView };
+type ViewNavState = { readverse: true; kind: 'view'; view: AppView; from?: AppView };
 
 export type ReadVerseNavState = RootNavState | ViewNavState;
 
 const ROOT_NAV_STATE: RootNavState = { readverse: true, kind: 'root' };
 
 export const getRootNavState = () => ROOT_NAV_STATE;
-export const getViewNavState = (view: AppView): ViewNavState => ({
+export const getViewNavState = (view: AppView, from?: AppView): ViewNavState => ({
   readverse: true,
   kind: 'view',
+  from,
   view,
 });
 
@@ -66,6 +67,7 @@ export const getBackTarget = (
   }
 
   if (
+    currentView === 'inbox' ||
     currentView === 'reader' ||
     currentView === 'archive' ||
     currentView === 'tree' ||
@@ -94,11 +96,10 @@ const persistCurrentAudioProgress = async (keepalive = true): Promise<void> => {
   if (
     state.currentAudioKind === 'document' &&
     state.currentDocumentPodcastId &&
-    state.currentReadingDocument?.id
+    state.currentAudioDocumentId
   ) {
     try {
-      await updateDocumentPodcastProgress(
-        state.currentReadingDocument.id,
+      await updatePodcastEpisodeProgress(
         state.currentDocumentPodcastId,
         {
           progress_sec: progressSec,
@@ -114,7 +115,7 @@ const persistCurrentAudioProgress = async (keepalive = true): Promise<void> => {
 
   if (state.currentAudioKind === 'mind_sync' && state.currentMindSyncArchiveId) {
     try {
-      await updateMindSyncProgress(
+      await updatePodcastEpisodeProgress(
         state.currentMindSyncArchiveId,
         {
           progress_sec: progressSec,

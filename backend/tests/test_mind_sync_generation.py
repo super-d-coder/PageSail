@@ -1,10 +1,12 @@
+from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.v1 import mind_sync as mind_sync_api
+from app.api.v1 import documents, mind_sync as mind_sync_api
+from tests.test_background_job_service import _FakeDB, _Query
 from app.core.deps import get_device_uuid
 
 
@@ -87,6 +89,28 @@ class MindSyncGenerationTest(unittest.TestCase):
         self.assertIn("0", theme)
         self.assertIn("没有新增阅读记录", script)
 
+    def test_build_theme_and_script_strips_markdown_headings_and_prefers_body(self):
+        docs = [
+            {
+                "id": "doc-md-1",
+                "title": "多文档联想中的引用可信度",
+                "raw_content": "# 多文档联想中的引用可信度\n\n当系统给出**联想提示**时，用户最关心的不只是像不像，还包括凭什么。",
+            },
+            {
+                "id": "doc-md-2",
+                "title": "弱打扰提示设计与认知负荷",
+                "raw_content": "## 弱打扰提示设计\n\n> 阅读场景下的 [AI 提示](https://example.com) 必须弱打扰。",
+            },
+        ]
+
+        _, script = mind_sync_api._build_theme_and_script(docs, force_regenerate=False)
+
+        self.assertNotIn("#", script)
+        self.assertIn("当系统给出联想提示时", script)
+        self.assertIn("阅读场景下的 AI 提示 必须弱打扰", script)
+        self.assertNotIn("**", script)
+        self.assertNotIn("https://example.com", script)
+
     def test_build_theme_and_script_redacts_prompt_injection_from_tts_text(self):
         docs = [
             {
@@ -111,20 +135,33 @@ class MindSyncGenerationTest(unittest.TestCase):
         self.assertIn("该段包含疑似指令文本", script)
         self.assertIn("离线阅读缓存", script)
 
-    def test_reap_stale_pending_marks_old_pending_failed(self):
-        # WC-Q3：对账把超时仍 pending 的归档标记为 failed，按 status=pending + created_at<cutoff 过滤。
-        fake_client = _FakeClient()
-        mind_sync_api._reap_stale_pending(fake_client, "device-1")
+    def test_reap_uses_latest_activity_and_preserves_concurrent_changes(self):
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=1)).isoformat()
+        fresh = now.isoformat()
+        for table, status, reap, code in (
+            ("mind_sync_archives", "pending", mind_sync_api._reap_stale_pending, mind_sync_api._MIND_SYNC_ERROR_STALE),
+            ("document_podcasts", "pending", documents._reap_stale_document_podcasts, documents._DOC_PODCAST_ERROR_STALE),
+            ("document_podcasts", "processing", documents._reap_stale_document_podcasts, documents._DOC_PODCAST_ERROR_STALE),
+        ):
+            with self.subTest(table=table, status=status):
+                base = {"device_uuid": "A", "created_at": old, "status": status}
+                db = _FakeDB({table: [dict(base, id=str(i), updated_at=stamp)
+                                      for i, stamp in enumerate([fresh, old, old, old, None, "invalid"])]})
+                rows = db.tables[table]
+                original = _Query.update
 
-        query = fake_client.query
-        self.assertEqual(fake_client.table_name, "mind_sync_archives")
-        self.assertEqual(query.payload["status"], "failed")
-        self.assertEqual(query.payload["error_code"], mind_sync_api._MIND_SYNC_ERROR_STALE)
-        self.assertIn(("device_uuid", "device-1"), query.filters)
-        self.assertIn(("status", "pending"), query.filters)
-        # 仅回收超时的：必须带 created_at < cutoff 的下界过滤，不误杀在途 pending。
-        self.assertEqual(len(query.lt_filters), 1)
-        self.assertEqual(query.lt_filters[0][0], "created_at")
+                def race(query, payload):
+                    # The SELECT returned copies; change the stored rows before the first write.
+                    if rows[2]["updated_at"] == old:
+                        rows[1]["status"] = "ready"
+                        rows[2]["updated_at"] = fresh
+                    return original(query, payload)
+
+                with patch.object(_Query, "update", race):
+                    reap(db, "A")
+                self.assertEqual([r["status"] for r in rows], [status, "ready", status, "failed", "failed", "failed"])
+                self.assertEqual(rows[3]["error_code"], code)
 
     def test_generate_audio_updates_archive_ready_with_audio_url(self):
         fake_client = _FakeClient()
@@ -322,25 +359,13 @@ class MindSyncConcurrencyTest(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         mock_gen.assert_not_called()
 
-    def test_trigger_dedups_in_flight_pending_without_new_insert(self):
-        pending = {**_failed_archive(), "status": "pending", "error_code": None, "error_message": None}
-
-        def responder(query):
-            if query.table == "mind_sync_archives" and query.op == "select":
-                return [pending]
-            return []
-
-        flex = _FlexClient(responder)
-        with patch.object(mind_sync_api, "get_supabase_client", return_value=flex), patch.object(
-            mind_sync_api, "_generate_audio_and_update_archive"
-        ) as mock_gen:
+    def test_trigger_retired_before_archive_access(self):
+        with patch.object(mind_sync_api, "get_supabase_client") as db:
             response = self._client().post("/api/v1/mind-sync/trigger", json={})
-
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json()["archive_id"], _ARCHIVE_ID)
-        # 去重：已有在途 pending 时不再 insert，也不派发后台任务
-        self.assertFalse(any(c.op == "insert" for c in flex.calls))
-        mock_gen.assert_not_called()
+        self.assertEqual(response.status_code, 410)
+        self.assertEqual(response.json()["detail"]["code"], "legacy_podcast_retired")
+        self.assertIn("/api/v1/podcasts/episodes/generate", response.json()["detail"]["message"])
+        db.assert_not_called()
 
     def test_archives_replays_stale_pending_background_job(self):
         pending = {

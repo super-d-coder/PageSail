@@ -11,6 +11,11 @@ class RagInlineRequest(BaseModel):
     )
     top_k: int = Field(default=3, ge=1, le=5)
     exclude_doc_id: str | None = Field(default=None, description="Optional doc_id to exclude from retrieval")
+    scope_doc_ids: list[str] | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional allowlist of doc_ids. None=full library; []=empty scope returning no hits.",
+    )
 
 
 class RagInlineHit(BaseModel):
@@ -20,8 +25,16 @@ class RagInlineHit(BaseModel):
     score: float
     embedding_score: float | None = None
     rerank_score: float | None = None
+    lexical_score: float | None = None
+    rrf_score: float | None = None
+    retrieval_channel: str | None = None
     section_title: str | None = None
     content_type: str | None = None
+    source_origin: str | None = None
+    chunk_strategy: str | None = None
+    parent_chunk_id: str | None = None
+    stable_paragraph_id: str | None = None
+    page_index: int | None = None
 
 
 class RagRetrievalTrace(BaseModel):
@@ -37,6 +50,12 @@ class RagRetrievalTrace(BaseModel):
     rerank_error: str | None = None
     degraded_note: str | None = None
     latency_ms: int
+    collection_version: str = ""
+    scope_applied: bool = False
+    cache_hit: bool = False
+    hybrid_lexical_applied: bool = False
+    lexical_candidate_count: int = 0
+    fusion_method: str = "vector_only"
 
 
 class RagInlineResponse(BaseModel):
@@ -83,6 +102,11 @@ class VectorChunkItem(BaseModel):
     source_url: str | None = None
     section_title: str | None = None
     content_type: str | None = None
+    source_origin: str | None = None
+    chunk_strategy: str | None = None
+    parent_chunk_id: str | None = None
+    stable_paragraph_id: str | None = None
+    page_index: int | None = None
     parse_status: str | None = None
     quality_status: str | None = None
     quality_reason_code: str | None = None

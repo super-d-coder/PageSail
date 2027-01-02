@@ -132,3 +132,87 @@ export const resolveParagraphIndexByContent = (
   }
   return null;
 };
+
+export const stripMarkdownSyntax = (text: string): string => {
+  const mathSpans: string[] = [];
+  const protectedText = text.replace(
+    /(\$\$[\s\S]*?\$\$|\$(?!\$)[^$\n]+?\$(?!\$)|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g,
+    (match) => {
+      mathSpans.push(match);
+      return `\u0000MATHTOKEN${mathSpans.length - 1}\u0000`;
+    },
+  );
+  return protectedText
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, (match) => match.replace(/```/g, ''))
+    .replace(/^>\s?/gm, '')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/\[(.*?)\]\((.*?)\)/g, '$1')
+    .replace(/[*_~`>#|]/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\u0000MATHTOKEN(\d+)\u0000/g, (_match, index: string) => mathSpans[Number(index)] || '')
+    .trim();
+};
+
+/**
+ * Split Markdown into block segments on blank lines strictly outside fenced
+ * ``` code blocks and $$...$$ display math blocks (mirrors backend M-04 fix).
+ */
+export const splitMarkdownBlockSegments = (raw: string): string[] => {
+  const normalized = (raw || '').replace(/\r\n/g, '\n');
+  if (!normalized.trim()) {
+    return [];
+  }
+  const segments: string[] = [];
+  let buffer: string[] = [];
+  let inCodeFence = false;
+  let inMathBlock = false;
+  let htmlBlockDepth = 0;
+
+  const flush = () => {
+    const joined = buffer.join('\n').trim();
+    if (joined) {
+      segments.push(joined);
+    }
+    buffer = [];
+  };
+
+  for (const line of normalized.split('\n')) {
+    const trimmed = line.trim();
+    if (!inMathBlock && trimmed.startsWith('```')) {
+      inCodeFence = !inCodeFence;
+      buffer.push(line);
+      continue;
+    }
+    if (!inCodeFence && trimmed.startsWith('$$')) {
+      const rest = trimmed.slice(2);
+      if (!inMathBlock) {
+        if (!rest.trimEnd().endsWith('$$') || rest.trim() === '') {
+          inMathBlock = true;
+        }
+      } else {
+        inMathBlock = false;
+      }
+      buffer.push(line);
+      continue;
+    }
+    if (!inCodeFence && !inMathBlock) {
+      const opens = (line.match(/<(?:div|table)(?:\s|>|$)/gi) || []).length;
+      const closes = (line.match(/<\/(?:div|table)\s*>/gi) || []).length;
+      if (htmlBlockDepth > 0 || opens > 0 || closes > 0) {
+        htmlBlockDepth = Math.max(0, htmlBlockDepth + opens - closes);
+        buffer.push(line);
+        continue;
+      }
+      if (trimmed === '') {
+        flush();
+        continue;
+      }
+    }
+    buffer.push(line);
+  }
+  flush();
+  return segments;
+};

@@ -1,10 +1,13 @@
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.api.v1 import insight_tree as insight_tree_api
+from app.schemas.insight_tree import InsightTreeEvidenceRequest
 
 
 _DEVICE = "11111111-1111-4111-8111-111111111111"
@@ -81,6 +84,32 @@ class InsightTreeEvidenceApiTest(unittest.TestCase):
 
     def tearDown(self):
         self.auth_patch.stop()
+
+    def test_evidence_doc_id_limits(self):
+        ids = [str(uuid4()) for _ in range(31)]
+        for count in (20, 21, 30):
+            with self.subTest(count=count):
+                request = InsightTreeEvidenceRequest(label="RAG", doc_ids=ids[:count])
+                self.assertEqual(request.doc_ids, ids[:count])
+        with self.assertRaises(ValidationError):
+            InsightTreeEvidenceRequest(label="RAG", doc_ids=ids)
+
+    def test_generated_keyword_can_request_evidence_for_all_30_documents(self):
+        ids = [str(uuid4()) for _ in range(30)]
+        fake_client = _FakeClient([
+            dict(id=doc_id, device_uuid=_DEVICE, title="RAG", raw_content="RAG retrieval")
+            for doc_id in ids
+        ])
+        with patch.object(insight_tree_api, "get_supabase_client", return_value=fake_client):
+            response = self.client.post(
+                "/api/v1/insight-tree/generate", headers={"X-Device-UUID": _DEVICE}, json={"max_nodes": 20},
+            )
+        self.assertEqual(response.status_code, 200)
+        keywords = [node for node in response.json()["nodes"] if node["id"].startswith("k")]
+        self.assertTrue(keywords)
+        for node in keywords:
+            request = InsightTreeEvidenceRequest(label=node["label"], doc_ids=node["doc_ids"])
+            self.assertCountEqual(request.doc_ids, ids)
 
     def test_evidence_uses_full_documents_for_current_device_only(self):
         fake_client = _FakeClient(
@@ -170,6 +199,44 @@ class InsightTreeEvidenceApiTest(unittest.TestCase):
         node_ids = {node["id"] for node in payload["nodes"]}
         for edge in payload["edges"]:
             self.assertIn(edge["target"], node_ids)
+
+    def test_evidence_filters_zero_hits_word_boundaries_double_count_and_centers_snippet(self):
+        long_body = ("无关背景说明。" * 25) + "核心术语 RAG 出现在长段落后半部分。" + ("补充实验说明。" * 10)
+        fake_client = _FakeClient(
+            [
+                {
+                    "id": _DOC_RAG_TITLE,
+                    "device_uuid": _DEVICE,
+                    "title": "纯英文测试",
+                    "raw_content": "This paragraph explains typography only.",
+                },
+                {
+                    "id": _DOC_RAG_BODY,
+                    "device_uuid": _DEVICE,
+                    "title": "长段落摘录测试",
+                    "raw_content": long_body,
+                },
+                {
+                    "id": _DOC_OTHER,
+                    "device_uuid": _DEVICE,
+                    "title": "零命中文档",
+                    "raw_content": "第一段。\n\n尾。",
+                },
+            ]
+        )
+        with patch.object(insight_tree_api, "get_supabase_client", return_value=fake_client):
+            response = self.client.post(
+                "/api/v1/insight-tree/evidence",
+                headers={"X-Device-UUID": _DEVICE},
+                json={"label": "RAG", "doc_ids": [_DOC_RAG_TITLE, _DOC_RAG_BODY, _DOC_OTHER]},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        evidence = response.json()["evidence"]
+        self.assertEqual([item["doc_id"] for item in evidence], [_DOC_RAG_BODY])
+        self.assertEqual(evidence[0]["score"], 1.5)
+        self.assertEqual(evidence[0]["relevance"], "正文命中")
+        self.assertIn("RAG", evidence[0]["snippet"])
 
 
 if __name__ == "__main__":

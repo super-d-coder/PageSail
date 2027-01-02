@@ -6,14 +6,18 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import functools
 import re
 import socket
+import anyio
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import HTTPException, UploadFile
+
+from app.core.http_timeouts import upstream_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -132,10 +136,10 @@ def _resolve_public_host(hostname: str) -> None:
             resolved_ip = ipaddress.ip_address(raw_ip)
         except ValueError:
             raise HTTPException(status_code=400, detail="URL host resolved to an invalid address")
+        from app.core.config import settings
         # Some local dev/mobile networks use RFC 2544 fake-IP DNS (198.18.0.0/15)
-        # for public domains. Keep literal 198.18.* URLs blocked above, but do not
-        # false-positive-block normal domains that resolve through that DNS mode.
-        if _is_blocked_ip(resolved_ip) and not _is_fake_ip_dns_address(resolved_ip):
+        # for public domains. Gate this exception behind explicit dev config.
+        if _is_blocked_ip(resolved_ip) and not (settings.allow_fake_ip_dns and _is_fake_ip_dns_address(resolved_ip)):
             raise HTTPException(status_code=400, detail="Private or local network URLs are not allowed")
 
 
@@ -179,6 +183,35 @@ def validate_redirect_url(
     )
 
 
+async def async_validate_public_http_url(
+    raw_url: str,
+    *,
+    allowed_hosts: set[str] | None = None,
+    allow_http: bool = True,
+) -> str:
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            validate_public_http_url,
+            raw_url, allowed_hosts=allowed_hosts, allow_http=allow_http,
+        ),
+    )
+
+
+async def async_validate_redirect_url(
+    current_url: str,
+    location: str | None,
+    *,
+    allowed_hosts: set[str] | None = None,
+    allow_http: bool = True,
+) -> str:
+    return await anyio.to_thread.run_sync(
+        functools.partial(
+            validate_redirect_url,
+            current_url, location, allowed_hosts=allowed_hosts, allow_http=allow_http,
+        ),
+    )
+
+
 def _assert_response_size(headers: httpx.Headers, *, max_bytes: int) -> None:
     content_length = headers.get("content-length")
     if not content_length:
@@ -204,7 +237,7 @@ def fetch_public_text(
     last_response: httpx.Response | None = None
 
     with httpx.Client(
-        timeout=timeout or httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+        timeout=timeout or upstream_timeout(60.0),
         follow_redirects=False,
         trust_env=False,
     ) as client:
@@ -244,19 +277,20 @@ async def open_public_stream(
     allowed_hosts: set[str] | None = None,
     timeout: httpx.Timeout | None = None,
 ) -> AsyncPublicStream:
-    current_url = validate_public_http_url(url, allowed_hosts=allowed_hosts)
+    current_url = await async_validate_public_http_url(url, allowed_hosts=allowed_hosts)
     client = httpx.AsyncClient(
-        timeout=timeout or httpx.Timeout(connect=10.0, read=90.0, write=10.0, pool=10.0),
+        timeout=timeout or upstream_timeout(90.0),
         follow_redirects=False,
         trust_env=False,
     )
+    response: httpx.Response | None = None
     try:
         for _ in range(_MAX_REDIRECTS + 1):
             request = client.build_request("GET", current_url, headers=headers or {})
             response = await client.send(request, stream=True)
             if response.is_redirect:
                 try:
-                    current_url = validate_redirect_url(
+                    current_url = await async_validate_redirect_url(
                         current_url,
                         response.headers.get("location"),
                         allowed_hosts=allowed_hosts,
@@ -266,8 +300,17 @@ async def open_public_stream(
                 continue
             return AsyncPublicStream(client=client, response=response, final_url=current_url)
         raise HTTPException(status_code=400, detail="Too many redirects")
-    except Exception:
-        await client.aclose()
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            if response is not None:
+                try:
+                    await response.aclose()
+                except (Exception, BaseException):
+                    pass
+            try:
+                await client.aclose()
+            except (Exception, BaseException):
+                pass
         raise
 
 
@@ -283,8 +326,14 @@ async def iter_limited_stream(stream: AsyncPublicStream, *, max_bytes: int):
                 break
             yield chunk
     finally:
-        await stream.response.aclose()
-        await stream.client.aclose()
+        with anyio.CancelScope(shield=True):
+            try:
+                await stream.response.aclose()
+            finally:
+                try:
+                    await stream.client.aclose()
+                except (Exception, BaseException):
+                    pass
 
 
 async def read_upload_to_temp(
@@ -293,31 +342,43 @@ async def read_upload_to_temp(
     suffix: str,
     max_bytes: int,
 ) -> ValidatedUpload:
+    import anyio
     import tempfile
 
     total = 0
     head = bytearray()
     tmp_path: Path | None = None
+    tmp_file = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            while True:
-                chunk = await file.read(_READ_CHUNK_SIZE)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise HTTPException(status_code=413, detail="Uploaded file is too large")
-                if len(head) < 512:
-                    head.extend(chunk[: 512 - len(head)])
-                tmp_file.write(chunk)
-    except Exception:
+        def _open_temp():
+            f = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+            return f, Path(f.name)
+
+        tmp_file, tmp_path = await anyio.to_thread.run_sync(_open_temp)
+        while True:
+            chunk = await file.read(_READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(status_code=413, detail="Uploaded file is too large")
+            if len(head) < 512:
+                head.extend(chunk[: 512 - len(head)])
+            await anyio.to_thread.run_sync(tmp_file.write, chunk)
+        await anyio.to_thread.run_sync(tmp_file.close)
+        tmp_file = None
+    except BaseException:
+        if tmp_file is not None:
+            try:
+                await anyio.to_thread.run_sync(tmp_file.close)
+            except Exception:
+                pass
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            await anyio.to_thread.run_sync(lambda: tmp_path.unlink(missing_ok=True))
         raise
 
     if total <= 0:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            await anyio.to_thread.run_sync(lambda: tmp_path.unlink(missing_ok=True))
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
     return ValidatedUpload(path=tmp_path, size_bytes=total, head=bytes(head))

@@ -1,14 +1,36 @@
-import { classic } from './lib/quietMode';
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, startTransition, lazy, Suspense } from 'react';
-import { flushSync } from 'react-dom';
-import { TabletSidebar } from './components/TabletSidebar';
+import { useShallow } from 'zustand/react/shallow';
+import { MotionConfig } from 'motion/react';
+import { GlobalAudioBridge } from './components/GlobalAudioBridge';
+import { UploadQueueBridge } from './components/UploadQueueBridge';
+import { LaunchSplash, shouldShowLaunchSplash } from './components/LaunchSplash';
+import { useMemo, useState, useEffect, useLayoutEffect, useRef, useCallback, startTransition, addTransitionType, ViewTransition, lazy, Suspense } from 'react';
+import { AppShell } from './components/AppShell';
 import { AboutDialog } from './components/AboutDialog';
 import { ShareInbox } from './components/ShareInbox';
+import { applyAestheticToDocument } from './lib/aestheticPreferences';
+import { hydrateActiveFontPackOnStartup } from './lib/fontPacks';
+import { dispatchOpenAppCapture, dispatchOpenAppSearch } from './lib/appShellEvents';
+import {
+  cleanupTempReadingSession,
+  dispatchHandoffShareText,
+  OPEN_QUICK_LOOKUP_EVENT,
+  OPEN_READ_LATER_INBOX_EVENT,
+  OPEN_TEMP_READING_EVENT,
+  setActiveTempReadingOpenMode,
+  type QuickLookupPayload,
+  type TempReadingSession,
+} from './lib/tempReadingBridge';
+import { readHiddenDocumentIds } from './offline/hiddenDocuments';
+import { getOrCreateDeviceUUID } from './utils/device';
+import { deleteDocumentTranslations } from './api/translations';
+import { flushPendingDocumentTranslationDeletes } from './offline/translationCache';
+import { isPassiveCloudBlocked, setOutboundPolicyState, subscribeOutboundPolicy } from './lib/outboundPolicy';
 import Home from './pages/Home';
 import { useAppStore } from './store/useAppStore';
 import { fetchHealth } from './api/system';
 import { hydrateCachedDocumentsFromIndexedDb } from './offline/documentRepository';
 import { hydrateLocalVectorStoreFromIndexedDb } from './offline/vectorStore';
+import { hydrateUploadQueue, subscribeUploadQueueChange } from './offline/uploadQueue';
 import {
   applyNavigationTransition,
   getBackTarget,
@@ -18,6 +40,12 @@ import {
   isHomeView,
   type AppView,
 } from './lib/navigation';
+
+const TempReadingWorkbench = lazy(() => import('./components/TempReadingWorkbench'));
+const InboxPage = lazy(() => import('./pages/InboxPage'));
+const QuickLookupSheet = lazy(() => import('./components/QuickLookupSheet'));
+const sessionKey = (session: TempReadingSession) =>
+  `${session.openMode}:${session.sessionId}:${session.nativeId ?? ''}`;
 
 const loadReader = () => import('./pages/Reader');
 const LazyReader = lazy(loadReader);
@@ -29,33 +57,115 @@ const ResourceManagement = lazy(() => import('./pages/ResourceManagement'));
 const AudioResourceManagement = lazy(() => import('./pages/AudioResourceManagement'));
 const Settings = lazy(() => import('./pages/Settings'));
 
+const routeClasses = {
+  default: 'none',
+  'nav-forward': 'nav-forward',
+  'nav-back': 'nav-back',
+  'nav-lateral': 'nav-lateral',
+} as const;
+
+type NavTransitionDirection = 'nav-forward' | 'nav-back' | 'nav-lateral';
+
+function classifyNavTransition(from: AppView, to: AppView): NavTransitionDirection {
+  if (to === 'reader' && (from === 'home' || from === 'inbox' || from === 'tree' || from === 'archive')) {
+    return 'nav-forward';
+  }
+  if (from === 'reader' && (to === 'home' || to === 'inbox' || to === 'tree' || to === 'archive')) {
+    return 'nav-back';
+  }
+  if (to === 'player' && (from === 'home' || from === 'reader' || from === 'archive')) {
+    return 'nav-forward';
+  }
+  if (from === 'player' && (to === 'reader' || to === 'archive' || to === 'home')) {
+    return 'nav-back';
+  }
+  if (from === 'resources' && (to === 'restore' || to === 'audio-resources')) {
+    return 'nav-forward';
+  }
+  if ((from === 'restore' || from === 'audio-resources') && to === 'resources') {
+    return 'nav-back';
+  }
+  return 'nav-lateral';
+}
+
 function RouteFallback() {
   return (
-    <div className="min-h-screen bg-slate-50 px-5 py-6 text-slate-500 dark:bg-slate-950 dark:text-slate-400">
-      <div className="mx-auto h-2 w-24 rounded-full bg-slate-200 dark:bg-slate-800" />
+    <div className="min-h-screen px-5 py-8" style={{ backgroundColor: 'var(--ps-bg)', color: 'var(--ps-ink-muted)' }}>
+      <div className="mx-auto h-2 w-24 rounded" style={{ backgroundColor: 'var(--ps-surface-tint)' }} />
     </div>
   );
 }
 
 export default function App() {
   const [currentView, setCurrentView] = useState<AppView>('home');
+  const [splashOpen, setSplashOpen] = useState<boolean>(() => shouldShowLaunchSplash());
+  const handleSplashComplete = useCallback(() => setSplashOpen(false), []);
   const {
     theme,
-    audioUrl,
-    isPlaying,
-    currentTime,
-    handleAudioEnded,
-    syncTime,
-    setDuration,
+    aesthetic,
+    syncSystemTheme,
+    documents,
     setDrawerOpen,
-    isDrawerOpen,
-    pausePlayback,
-    setAudioError,
-    currentAudioKind,
     setCurrentReadingDocument,
     ensureDocumentDetail,
-  } = useAppStore();
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  } = useAppStore(useShallow((state) => ({
+    theme: state.theme,
+    aesthetic: state.aesthetic,
+    syncSystemTheme: state.syncSystemTheme,
+    documents: state.documents,
+    setDrawerOpen: state.setDrawerOpen,
+    setCurrentReadingDocument: state.setCurrentReadingDocument,
+    ensureDocumentDetail: state.ensureDocumentDetail,
+  })));
+  const [tempSession, setTempSession] = useState<TempReadingSession | null>(null);
+  const [quickLookup, setQuickLookup] = useState<QuickLookupPayload | null>(null);
+  const activeSession = useRef<TempReadingSession | null>(null);
+  const visibleDocuments = useMemo(() => {
+    if (!tempSession && !quickLookup) return [];
+    const device = getOrCreateDeviceUUID();
+    const hidden = new Set(readHiddenDocumentIds());
+    return documents.filter(doc => doc.device_uuid === device && !hidden.has(doc.id));
+  }, [documents, tempSession, quickLookup]);
+
+  // Update synchronously: multiple shares can arrive before React commits a render.
+  const replaceSession = useCallback((next: TempReadingSession | null) => {
+    const prev = activeSession.current;
+    activeSession.current = next;
+    setActiveTempReadingOpenMode(next?.openMode ?? 'library');
+    const sameNativeCopy = prev?.nativeId && prev.nativeId === next?.nativeId
+      && prev.nativeStorage === next.nativeStorage;
+    if (prev && prev !== next && !sameNativeCopy) {
+      void cleanupTempReadingSession(prev);
+    }
+    setTempSession(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    const onOpenTemp = (event: Event) => {
+      const detail = (event as CustomEvent<TempReadingSession>).detail;
+      if (detail) replaceSession(detail);
+    };
+    const onOpenInbox = () => {
+      navigateToRef.current?.('inbox');
+    };
+    const onOpenQuickLookup = (event: Event) => {
+      const detail = (event as CustomEvent<QuickLookupPayload>).detail;
+      if (detail?.text?.trim()) {
+        setQuickLookup({ ...detail, text: detail.text.trim() });
+      }
+    };
+    window.addEventListener(OPEN_TEMP_READING_EVENT, onOpenTemp);
+    window.addEventListener(OPEN_READ_LATER_INBOX_EVENT, onOpenInbox);
+    window.addEventListener(OPEN_QUICK_LOOKUP_EVENT, onOpenQuickLookup);
+    return () => {
+      window.removeEventListener(OPEN_TEMP_READING_EVENT, onOpenTemp);
+      window.removeEventListener(OPEN_READ_LATER_INBOX_EVENT, onOpenInbox);
+      window.removeEventListener(OPEN_QUICK_LOOKUP_EVENT, onOpenQuickLookup);
+      void cleanupTempReadingSession(activeSession.current);
+      activeSession.current = null;
+      setActiveTempReadingOpenMode('library');
+    };
+  }, [replaceSession]);
   const [aboutOpen, setAboutOpen] = useState(false);
   const showAbout = (open: boolean) => {
     if (open && !aboutOpen) {
@@ -66,52 +176,65 @@ export default function App() {
       if (window.history.state?.about) window.history.back();
     }
   };
-  const audioRef = useRef<HTMLAudioElement>(null);
   const currentViewRef = useRef<AppView>('home');
+  const navigateToRef = useRef<((nextView: AppView) => void) | null>(null);
+  const pendingViewRef = useRef<AppView | null>(null);
   const navTransitionRef = useRef<Promise<void>>(Promise.resolve());
   const mountedRef = useRef(false);
   const backFallbackTimerRef = useRef<number | null>(null);
   const backInFlightRef = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     currentViewRef.current = currentView;
+    if (pendingViewRef.current === currentView) pendingViewRef.current = null;
   }, [currentView]);
 
   useEffect(() => {
-    if (theme === 'dark') {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
-  }, [theme]);
+    setOutboundPolicyState({ activeView: currentView, openMode: tempSession?.openMode ?? 'library' });
+  }, [currentView, tempSession?.openMode]);
 
   useEffect(() => {
-    if (audioRef.current) {
-      if (isPlaying) {
-        const playingUrl = audioUrl;
-        audioRef.current.play().catch(() => {
-          if (useAppStore.getState().audioUrl === playingUrl) {
-            setAudioError('音频播放失败，请检查网络或重新下载后重试');
-          }
-        });
-      } else {
-        audioRef.current.pause();
-      }
-    }
-  }, [isPlaying, audioUrl, setAudioError]);
+    applyAestheticToDocument(aesthetic, theme);
+  }, [aesthetic, theme]);
 
   useEffect(() => {
-    if (audioRef.current) {
-      if (Math.abs(audioRef.current.currentTime - currentTime) > 0.5) {
-        audioRef.current.currentTime = currentTime;
-      }
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!media) return;
+    const onChange = (event: MediaQueryListEvent) => syncSystemTheme(event.matches);
+    if (media.addEventListener) {
+      media.addEventListener('change', onChange);
+      return () => media.removeEventListener('change', onChange);
     }
-  }, [currentTime]);
+    media.addListener?.(onChange);
+    return () => media.removeListener?.(onChange);
+  }, [syncSystemTheme]);
 
   useEffect(() => {
     fetchHealth().catch((error) => {
       console.error('[System] Health check request failed', error);
     });
+  }, []);
+
+  useEffect(() => {
+    const syncPendingDeletes = () => {
+      if (isPassiveCloudBlocked()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      void flushPendingDocumentTranslationDeletes(
+        (docId, targetLang) => deleteDocumentTranslations(docId, targetLang),
+        { deviceUuid: getOrCreateDeviceUUID(), isOnline: true },
+      );
+    };
+    syncPendingDeletes();
+    window.addEventListener('online', syncPendingDeletes);
+    const unsubscribe = subscribeOutboundPolicy((_next, previous) => {
+      if ((previous.openMode !== 'library' || (previous.activeView === 'reader' && previous.readingMode === 'immersive')) && !isPassiveCloudBlocked() && navigator.onLine) syncPendingDeletes();
+    });
+    return () => {
+      unsubscribe();
+      window.removeEventListener('online', syncPendingDeletes);
+    };
   }, []);
 
   useEffect(() => {
@@ -128,6 +251,22 @@ export default function App() {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    void hydrateActiveFontPackOnStartup();
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeUploadQueueChange(() => {
+      useAppStore.getState().refreshPendingUploadCount();
+    });
+    void hydrateUploadQueue()
+      .then(() => {
+        useAppStore.getState().refreshPendingUploadCount();
+      })
+      .catch(() => undefined);
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
@@ -149,18 +288,6 @@ export default function App() {
     };
   }, []);
 
-  const handleTimeUpdate = () => {
-    if (audioRef.current) {
-      syncTime(audioRef.current.currentTime);
-    }
-  };
-
-  const handleLoadedMetadata = () => {
-    if (audioRef.current) {
-      setDuration(audioRef.current.duration);
-    }
-  };
-
   const runTransition = useCallback((task: () => Promise<void>) => {
     navTransitionRef.current = navTransitionRef.current.then(task).catch((error) => {
       console.error('[Navigation] transition failed', error);
@@ -180,68 +307,64 @@ export default function App() {
   const loadedReader = useRef<typeof import('./pages/Reader').default | null>(null);
   const Reader = loadedReader.current ?? LazyReader;
   const routeIntent = useRef(0);
-  const readerTransition = useRef<ViewTransition | null>(null);
-  const showView = useCallback(async (from: AppView, to: AppView) => {
+  const showView = useCallback(async (to: AppView, direction: NavTransitionDirection) => {
     const intent = ++routeIntent.current;
-    readerTransition.current?.skipTransition();
-    if (to === 'reader') loadedReader.current = (await loadReader()).default;
-    if (intent !== routeIntent.current) return;
-    const commit = () => {
-      if (intent !== routeIntent.current) return;
-      if (to === 'reader') window.scrollTo(0, 0);
-      flushSync(() => setCurrentView(to));
-    };
-    if (from !== 'reader' && to !== 'reader') {
-      startTransition(() => setCurrentView(to));
-      return;
-    }
-    if (!document.startViewTransition) {
-      if (from === 'reader') {
-        const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-        const shift = matchMedia('(orientation: landscape)').matches ? '36px 0' : '0 16px';
-        const exit = document.querySelector('.reader-page')?.animate(
-          [{ opacity: 1 }, { opacity: 0, translate: reduced ? '0 0' : shift }],
-          { duration: reduced ? 80 : 170, easing: 'ease-out' },
-        );
-        if (exit) await exit.finished.catch(() => {});
-      }
-      commit();
-      return;
-    }
-    const root = document.documentElement;
-    root.dataset.readerRoute = to === 'reader' ? 'enter' : 'exit';
-    const transition = document.startViewTransition(commit);
-    readerTransition.current = transition;
-    try {
-      await transition.finished;
-    } finally {
-      if (readerTransition.current === transition) {
-        delete root.dataset.readerRoute;
-        readerTransition.current = null;
+    pendingViewRef.current = to;
+    if (to === 'reader') {
+      try {
+        const reader = await loadReader();
+        if (intent !== routeIntent.current) return false;
+        loadedReader.current = reader.default;
+      } catch (error) {
+        if (intent === routeIntent.current) {
+          console.warn('[Navigation] Failed to load reader', error);
+          pendingViewRef.current = null;
+          const view = currentViewRef.current;
+          window.history.replaceState(isHomeView(view) ? getRootNavState() : getViewNavState(view), '');
+        }
+        return false;
       }
     }
+    startTransition(() => {
+      addTransitionType(direction);
+      setCurrentView(to);
+    });
+    return true;
   }, []);
 
   const navigateTo = useCallback((nextView: AppView) => {
     const from = currentViewRef.current;
-    if (from === nextView) {
+    if (from === nextView || pendingViewRef.current === nextView) {
       return;
     }
 
+    // A subtitle jump reopens the reader already beneath the player.
+    const entry = window.history.state;
+    if (from === 'player' && nextView === 'reader' && entry?.from === 'reader') {
+      window.history.back();
+      return;
+    }
     if (nextView === 'reader') {
-      readerOrigin.current = from;
+      readerOrigin.current = from === 'player' ? entry?.from ?? 'home' : from;
       if (from === 'home') libraryScroll.current = window.scrollY;
     }
     if (typeof window !== 'undefined') {
       if (isHomeView(nextView)) {
         window.history.replaceState(getRootNavState(), '');
+      } else if (from === 'player' && nextView === 'reader') {
+        window.history.replaceState(getViewNavState(nextView, entry?.from), '');
       } else {
-        window.history.pushState(getViewNavState(nextView), '');
+        window.history.pushState(getViewNavState(nextView, from), '');
       }
     }
 
-    void showView(from, nextView);
+    const direction = classifyNavTransition(from, nextView);
+    void showView(nextView, direction);
   }, [showView]);
+
+  useLayoutEffect(() => {
+    navigateToRef.current = navigateTo;
+  }, [navigateTo]);
 
   const backToTarget = useCallback((from: AppView, target: AppView, reason: 'history' | 'button' | 'fallback') => {
     return runTransition(async () => {
@@ -250,7 +373,7 @@ export default function App() {
         if (reader) reader.dataset.leaving = 'true';
       }
       await applyNavigationTransition({ from, to: target, reason });
-      await showView(from, target);
+      if (!await showView(target, classifyNavTransition(from, target))) return;
       if (typeof window !== 'undefined' && reason !== 'history') {
         if (isHomeView(target)) {
           window.history.replaceState(getRootNavState(), '');
@@ -333,7 +456,9 @@ export default function App() {
 
       if (from === target) {
         routeIntent.current++;
-        readerTransition.current?.skipTransition();
+        pendingViewRef.current = null;
+        // Supersede a pending lazy route even if its transition hasn't committed yet.
+        setCurrentView(target);
         return;
       }
 
@@ -362,61 +487,184 @@ export default function App() {
     }
   }, [currentView, setDrawerOpen]);
 
-  useEffect(() => {
-    if (currentAudioKind === 'mind_sync' && currentView !== 'player' && isPlaying) {
-      pausePlayback();
+  const handleOpenSearch = useCallback(() => {
+    if (currentViewRef.current !== 'home') {
+      navigateTo('home');
+      window.setTimeout(() => dispatchOpenAppSearch({ history: false }), 60);
+      return;
     }
-  }, [currentView, isPlaying, pausePlayback, currentAudioKind]);
+    dispatchOpenAppSearch({ history: false });
+  }, [navigateTo]);
+
+  const handleOpenCapture = useCallback(() => {
+    if (currentViewRef.current !== 'home') {
+      navigateTo('home');
+      window.setTimeout(() => dispatchOpenAppCapture(), 60);
+      return;
+    }
+    dispatchOpenAppCapture();
+  }, [navigateTo]);
+
+  useEffect(() => {
+    if (tempSession || quickLookup) {
+      setSplashOpen(false);
+    }
+  }, [tempSession, quickLookup]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (splashOpen) return;
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        handleOpenSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleOpenSearch, splashOpen]);
 
   return (
-    <>
-      <ShareInbox onRead={doc => {
-        setCurrentReadingDocument(doc);
-        navigateTo('reader');
-      }} />
-      {audioUrl && (
-        <audio
-          ref={audioRef}
-          src={audioUrl}
-          onEnded={handleAudioEnded}
-          onTimeUpdate={handleTimeUpdate}
-          onLoadedMetadata={handleLoadedMetadata}
-          onError={() => setAudioError('音频文件无法播放，请检查网络或重新下载后重试')}
-          className="hidden"
-        />
-      )}
-      {(classic || currentView !== 'home') && !['reader', 'player', 'tree'].includes(currentView) && <TabletSidebar collapsed={sidebarCollapsed} onCollapse={setSidebarCollapsed} view={currentView} navigate={navigateTo} about={() => showAbout(true)} />}
-      <div className="page-content" data-fallback-motion={typeof document.startViewTransition !== 'function'} data-view={currentView}>
-      {(currentView === 'home' || (currentView === 'reader' && readerOrigin.current === 'home')) && <Home active={currentView === 'home'} onNavigate={navigateTo} isAboutOpen={aboutOpen} setIsAboutOpen={showAbout} />}
-      <Suspense fallback={<RouteFallback />}>
-        {currentView === 'reader' && <Reader onNavigate={navigateTo} onBack={requestBack} />}
-        {currentView === 'player' && <Player onNavigate={navigateTo} onBack={requestBack} />}
-        {currentView === 'tree' && (
-          <InsightTree
-            onBack={requestBack}
+    <MotionConfig reducedMotion="user">
+      <LaunchSplash open={splashOpen} onComplete={handleSplashComplete} />
+      <div className="relative z-[202]">
+        <ShareInbox onRead={doc => {
+          setCurrentReadingDocument(doc);
+          navigateTo('reader');
+        }} />
+      </div>
+      <Suspense fallback={null}>
+        {tempSession && (
+          <TempReadingWorkbench
+            key={sessionKey(tempSession)}
+            session={tempSession}
+            docs={visibleDocuments}
+            dark={theme === 'dark'}
+            onClose={() => replaceSession(null)}
+          />
+        )}
+        {quickLookup && (
+          <QuickLookupSheet
+            payload={quickLookup}
+            docs={visibleDocuments}
+            dark={theme === 'dark'}
+            onClose={() => setQuickLookup(null)}
             onOpenDocument={(doc) => {
-              void ensureDocumentDetail(doc).then((detailedDocument) => {
-                if (!detailedDocument) {
-                  return;
-                }
-                setCurrentReadingDocument(detailedDocument);
-                navigateTo('reader');
-              }).catch((error) => {
-                console.warn('[App] ensureDocumentDetail failed in onOpenDocument', error);
-              });
+              setQuickLookup(null);
+              void ensureDocumentDetail(doc)
+                .then((detailedDocument) => {
+                  if (!detailedDocument) return;
+                  setCurrentReadingDocument(detailedDocument);
+                  navigateTo('reader');
+                })
+                .catch((error) => {
+                  console.warn('[App] ensureDocumentDetail failed in QuickLookupSheet', error);
+                });
+            }}
+            onSaveAsLibraryNote={(text) => {
+              setQuickLookup(null);
+              dispatchHandoffShareText(text);
             }}
           />
         )}
-        {currentView === 'archive' && <MindSyncArchive onNavigate={navigateTo} onBack={requestBack} />}
-        {currentView === 'restore' && <VectorRestoreCenter onBack={requestBack} />}
-        {currentView === 'resources' && <ResourceManagement onNavigate={navigateTo} onBack={requestBack} />}
-        {currentView === 'audio-resources' && (
-          <AudioResourceManagement onBack={requestBack} />
-        )}
-        {currentView === 'settings' && <Settings onBack={requestBack} />}
       </Suspense>
-      <AboutDialog open={aboutOpen} isDarkMode={theme === 'dark'} onClose={() => showAbout(false)} />
-      </div>
-    </>
+      <GlobalAudioBridge currentView={currentView} />
+      <UploadQueueBridge currentView={currentView} />
+      <AppShell
+        currentView={currentView}
+        onNavigate={navigateTo}
+        onOpenSearch={handleOpenSearch}
+        onOpenCapture={handleOpenCapture}
+        onOpenAbout={() => showAbout(true)}
+      >
+        <div
+          className="page-content"
+          data-fallback-motion={
+            !(
+              typeof document !== 'undefined' &&
+              typeof document.startViewTransition === 'function' &&
+              typeof CSS !== 'undefined' &&
+              typeof CSS.supports === 'function' &&
+              CSS.supports('view-transition-class', 'pagesail') &&
+              typeof (globalThis as { ViewTransition?: { prototype: object } }).ViewTransition !== 'undefined' &&
+              'types' in (globalThis as { ViewTransition: { prototype: object } }).ViewTransition.prototype
+            )
+          }
+          data-view={currentView}
+        >
+          {(currentView === 'home' || (currentView === 'reader' && readerOrigin.current === 'home')) && (
+            <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+              <Home active={currentView === 'home'} onNavigate={navigateTo} isAboutOpen={aboutOpen} setIsAboutOpen={showAbout} />
+            </ViewTransition>
+          )}
+          <Suspense fallback={<RouteFallback />}>
+            {currentView === 'inbox' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <InboxPage onOpenSession={replaceSession} />
+              </ViewTransition>
+            )}
+            {currentView === 'reader' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <Reader onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'player' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <Player onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'tree' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <InsightTree
+                  onNavigate={navigateTo}
+                  onBack={requestBack}
+                  onOpenDocument={(doc) => {
+                    void ensureDocumentDetail(doc).then((detailedDocument) => {
+                      if (!detailedDocument) {
+                        return;
+                      }
+                      setCurrentReadingDocument(detailedDocument);
+                      navigateTo('reader');
+                    }).catch((error) => {
+                      console.warn('[App] ensureDocumentDetail failed in onOpenDocument', error);
+                    });
+                  }}
+                />
+              </ViewTransition>
+            )}
+            {currentView === 'archive' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <MindSyncArchive onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'restore' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <VectorRestoreCenter onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'resources' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <ResourceManagement onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'audio-resources' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <AudioResourceManagement onNavigate={navigateTo} onBack={requestBack} />
+              </ViewTransition>
+            )}
+            {currentView === 'settings' && (
+              <ViewTransition default="none" enter={routeClasses} exit={routeClasses}>
+                <Settings onBack={requestBack} onNavigate={navigateTo} />
+              </ViewTransition>
+            )}
+          </Suspense>
+          <AboutDialog
+            open={aboutOpen}
+            isDarkMode={theme === 'dark'}
+            onClose={() => showAbout(false)}
+            onReplaySplash={() => setSplashOpen(true)}
+          />
+        </div>
+      </AppShell>
+    </MotionConfig>
   );
 }

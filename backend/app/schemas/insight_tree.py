@@ -1,5 +1,6 @@
 """Pydantic schemas for Insight Tree APIs."""
 
+from app.schemas.evidence import EvidenceRef
 from pydantic import BaseModel, Field
 
 
@@ -11,12 +12,14 @@ class InsightTreeNode(BaseModel):
     id: str
     label: str
     doc_ids: list[str] = Field(default_factory=list)
+    node_type: str | None = None
 
 
 class InsightTreeEdge(BaseModel):
     source: str
     target: str
     weight: float = 1.0
+    relation_type: str | None = None
 
 
 class InsightTreeGenerateResponse(BaseModel):
@@ -26,7 +29,7 @@ class InsightTreeGenerateResponse(BaseModel):
 
 class InsightTreeEvidenceRequest(BaseModel):
     label: str = Field(min_length=1, max_length=80)
-    doc_ids: list[str] = Field(default_factory=list, max_length=20)
+    doc_ids: list[str] = Field(default_factory=list, max_length=30)
 
 
 class InsightTreeEvidenceItem(BaseModel):
@@ -37,6 +40,7 @@ class InsightTreeEvidenceItem(BaseModel):
     score: float
     paragraph_id: str | None = None
     paragraph_index: int | None = None
+    evidence_refs: list[EvidenceRef] = Field(default_factory=list)
 
 
 class InsightTreeEvidenceResponse(BaseModel):
